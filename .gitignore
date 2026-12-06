@@ -6,3 +6,5 @@ __pycache__/
 env/
 venv/
 *.log
+.family_users.json
+.pairing_keys.json

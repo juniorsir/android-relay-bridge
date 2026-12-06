@@ -21,6 +21,8 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
+import time
 import unittest
 from aiohttp import web, WSServerHandshakeError
 from aiohttp.test_utils import AioHTTPTestCase
@@ -28,15 +30,24 @@ from aiohttp.test_utils import AioHTTPTestCase
 TEST_PHONE_KEY = "phone_secret_key_abcdef_1234567890"
 TEST_CLI_KEY = "cli_secret_key_zyxwvu_0987654321"
 
+_TMP_FAMILY_STORE = tempfile.NamedTemporaryFile(prefix="test_family_", suffix=".json", delete=False)
+_TMP_FAMILY_STORE.close()
+
 os.environ["PHONE_KEY"] = TEST_PHONE_KEY
 os.environ["CLI_KEY"] = TEST_CLI_KEY
 os.environ["PORT"] = "10000"
+os.environ["FAMILY_STORE_PATH"] = _TMP_FAMILY_STORE.name
 
 import relay_server
 
 
 class TestPrivateRelay(AioHTTPTestCase):
     async def get_application(self) -> web.Application:
+        if os.path.exists(_TMP_FAMILY_STORE.name):
+            try:
+                os.unlink(_TMP_FAMILY_STORE.name)
+            except OSError:
+                pass
         return relay_server.create_app()
 
     async def test_01_health_check_zero_leak_and_headers(self):
@@ -393,6 +404,266 @@ class TestPrivateRelay(AioHTTPTestCase):
         resp = await self.client.get(f"/c/{TEST_CLI_KEY}/send_cmd.py")
         self.assertEqual(resp.status, 200)
         self.assertEqual(resp.headers.get("Content-Type"), "text/x-python")
+
+    async def test_14_family_user_network_traffic_view_only_rbac(self):
+        """Admin creates a network_traffic_view user; view works, mutations & other scopes return 403."""
+        # 1. Admin UI page loads
+        admin_html = await self.client.get(f"/c/{TEST_CLI_KEY}/family")
+        self.assertEqual(admin_html.status, 200)
+        self.assertEqual(admin_html.content_type, "text/html")
+        self.assertIn("script-src 'unsafe-inline'", admin_html.headers.get("Content-Security-Policy", ""))
+
+        # 2. Wrong CLI key cannot access admin family API
+        bad_admin = await self.client.get("/c/wrong_cli_key_abcdefghij123456/family/users")
+        self.assertEqual(bad_admin.status, 401)
+
+        # 3. Create restricted family user (network_traffic_view, view-only)
+        create_res = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={"name": "Mom", "preset": "network_traffic_view"},
+        )
+        self.assertEqual(create_res.status, 201)
+        created = await create_res.json()
+        self.assertTrue(created["success"])
+        user = created["user"]
+        user_id = user["id"]
+        user_key = user["key"]
+        self.assertTrue(user["readOnly"])
+        self.assertEqual(user["scopes"], ["network_traffic_view"])
+
+        # 4. Connect simulated phone + auto-sync owner token
+        phone_ws = await self.client.ws_connect(f"/p/{TEST_PHONE_KEY}/ws")
+        await phone_ws.send_str(json.dumps({"type": "HELLO"}))
+        await asyncio.sleep(0.05)
+
+        seen_phone_rpcs = []
+
+        async def phone_worker():
+            try:
+                while True:
+                    msg = json.loads(await phone_ws.receive_str())
+                    if msg.get("type") == "HTTP_RPC":
+                        seen_phone_rpcs.append(msg)
+                        req_id = msg.get("requestId")
+                        ep = msg.get("endpoint")
+                        reply = {
+                            "type": "HTTP_RPC_RESULT",
+                            "requestId": req_id,
+                            "reqId": req_id,
+                            "success": True,
+                            "endpoint": ep,
+                            "rxBytes": 123456,
+                            "apps": [{"appName": "YouTube", "rxBytes": 5555}],
+                        }
+                        await phone_ws.send_str(json.dumps(reply))
+            except Exception:
+                pass
+
+        worker_task = asyncio.create_task(phone_worker())
+        try:
+            # Owner runs an authenticated call -> delegated token auto-syncs cleanly
+            owner_res = await self.client.get(
+                f"/c/{TEST_CLI_KEY}/api/security/status",
+                headers={"Authorization": "Bearer aura_cli_delegated_owner_tok"},
+            )
+            self.assertEqual(owner_res.status, 200)
+
+            # 5. Family Portal HTML + /me discovery
+            portal_html = await self.client.get(f"/u/{user_key}")
+            self.assertEqual(portal_html.status, 200)
+            self.assertEqual(portal_html.content_type, "text/html")
+
+            me_res = await self.client.get(f"/u/{user_key}/me")
+            self.assertEqual(me_res.status, 200)
+            me_data = await me_res.json()
+            self.assertEqual(me_data["name"], "Mom")
+            self.assertTrue(me_data["readOnly"])
+            self.assertTrue(me_data["deviceTokenConfigured"])
+            self.assertNotIn("aura_cli_delegated_owner_tok", json.dumps(me_data))
+
+            # 6. Allowed read-only network traffic endpoints succeed & receive delegated device token
+            net_status = await self.client.get(f"/u/{user_key}/api/network/status")
+            self.assertEqual(net_status.status, 200)
+            net_json = await net_status.json()
+            self.assertTrue(net_json["success"])
+            self.assertEqual(net_json["rxBytes"], 123456)
+            self.assertEqual(seen_phone_rpcs[-1]["token"], "aura_cli_delegated_owner_tok")
+
+            # POST read-only inspect (matches send_cmd.py pattern) is allowed
+            app_insp = await self.client.post(
+                f"/u/{user_key}/api/network/app/inspect",
+                json={"target": "youtube", "limit": 10},
+            )
+            self.assertEqual(app_insp.status, 200)
+
+            # 7. Restricted mutating network endpoints are BLOCKED (403) before reaching phone
+            before_count = len(seen_phone_rpcs)
+            for blocked_ep in (
+                "/api/network/moderation/block",
+                "/api/network/moderation/unblock",
+                "/api/network/moderation/service",
+                "/api/network/app/block",
+                "/api/adult-shield/policy",
+                "/api/shell/exec",
+                "/api/location",
+                "/api/screen/capture",
+                "/api/fs/read",
+            ):
+                r_get = await self.client.get(f"/u/{user_key}{blocked_ep}")
+                self.assertEqual(r_get.status, 403, f"Expected 403 for GET {blocked_ep}")
+                r_post = await self.client.post(
+                    f"/u/{user_key}{blocked_ep}",
+                    json={"domain": "example.com", "action": "block"},
+                )
+                self.assertEqual(r_post.status, 403, f"Expected 403 for POST {blocked_ep}")
+
+            # Payload endpoint override & mutating action query param blocked
+            spoof = await self.client.post(
+                f"/u/{user_key}/api/network/status",
+                json={"endpoint": "/api/shell/exec"},
+            )
+            self.assertEqual(spoof.status, 403)
+            act_block = await self.client.get(f"/u/{user_key}/api/network/moderation/logs?action=block")
+            self.assertEqual(act_block.status, 403)
+
+            self.assertEqual(len(seen_phone_rpcs), before_count)
+
+            # 8. WebSocket /u/{key}/ws enforces same RBAC and never receives unsolicited CLI alerts
+            fam_ws = await self.client.ws_connect(f"/u/{user_key}/ws")
+            await fam_ws.send_str(json.dumps({
+                "type": "HTTP_RPC",
+                "endpoint": "/api/network/apps",
+                "requestId": "fam_ws_ok",
+            }))
+            ws_ok = json.loads(await fam_ws.receive_str())
+            self.assertTrue(ws_ok["success"])
+            self.assertEqual(ws_ok["requestId"], "fam_ws_ok")
+
+            await fam_ws.send_str(json.dumps({
+                "type": "SHELL_EXEC",
+                "command": "id",
+                "requestId": "fam_ws_bad1",
+            }))
+            ws_bad1 = json.loads(await fam_ws.receive_str())
+            self.assertFalse(ws_bad1["success"])
+            self.assertIn("403", ws_bad1["error"])
+
+            await fam_ws.send_str(json.dumps({
+                "type": "HTTP_RPC",
+                "endpoint": "/api/network/moderation/block",
+                "requestId": "fam_ws_bad2",
+            }))
+            ws_bad2 = json.loads(await fam_ws.receive_str())
+            self.assertFalse(ws_bad2["success"])
+            self.assertIn("403", ws_bad2["error"])
+
+            # Unsolicited broadcast from phone does NOT leak to family WS
+            await phone_ws.send_str(json.dumps({"type": "CLIPBOARD_EVENT", "text": "secret_otp"}))
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(fam_ws.receive_str(), timeout=0.1)
+            await fam_ws.close()
+
+            # 9. Admin pause -> 403, re-enable -> 200, rotate key -> old 401 / new 200, delete -> 401
+            await self.client.post(
+                f"/c/{TEST_CLI_KEY}/family/users/{user_id}/update",
+                json={"enabled": False},
+            )
+            disabled_res = await self.client.get(f"/u/{user_key}/api/network/status")
+            self.assertEqual(disabled_res.status, 403)
+
+            await self.client.post(
+                f"/c/{TEST_CLI_KEY}/family/users/{user_id}/update",
+                json={"enabled": True},
+            )
+            rot_res = await self.client.post(f"/c/{TEST_CLI_KEY}/family/users/{user_id}/rotate", json={})
+            self.assertEqual(rot_res.status, 200)
+            new_key = (await rot_res.json())["user"]["key"]
+            self.assertNotEqual(new_key, user_key)
+
+            self.assertEqual((await self.client.get(f"/u/{user_key}/api/network/status")).status, 401)
+            self.assertEqual((await self.client.get(f"/u/{new_key}/api/network/status")).status, 200)
+
+            # Export env JSON & delete user
+            exp_res = await self.client.get(f"/c/{TEST_CLI_KEY}/family/export-env")
+            self.assertEqual(exp_res.status, 200)
+            exp_data = json.loads((await exp_res.json())["FAMILY_USERS_JSON"])
+            self.assertEqual(len(exp_data), 1)
+            self.assertEqual(exp_data[0]["key"], new_key)
+
+            del_res = await self.client.delete(f"/c/{TEST_CLI_KEY}/family/users/{user_id}")
+            self.assertEqual(del_res.status, 200)
+            self.assertEqual((await self.client.get(f"/u/{new_key}/me")).status, 401)
+        finally:
+            worker_task.cancel()
+            await phone_ws.close()
+
+    async def test_15_family_user_expiry_and_custom_scope(self):
+        """Custom scoped user and expired user enforcement."""
+        # Create user restricted ONLY to location_view
+        res = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={"name": "Dad", "scopes": ["location_view"], "expires_in_hours": 1},
+        )
+        self.assertEqual(res.status, 201)
+        u = (await res.json())["user"]
+        u_key = u["key"]
+
+        # Network endpoints denied (403) because only location_view was granted
+        self.assertEqual((await self.client.get(f"/u/{u_key}/api/network/status")).status, 403)
+
+        # Force expiry -> 403 expired
+        fm: relay_server.FamilyUserManager = self.app["family"]
+        fm.users[u["id"]]["expires_at"] = time.time() - 5.0
+        exp_resp = await self.client.get(f"/u/{u_key}/me")
+        self.assertEqual(exp_resp.status, 403)
+        self.assertIn("expired", (await exp_resp.json()).get("error", "").lower())
+
+    async def test_16_member_login_ui_and_passcode_auth(self):
+        """Member sign-in UI (/members) supports Name + Passcode and direct Key login."""
+        login_html = await self.client.get("/members")
+        self.assertEqual(login_html.status, 200)
+        self.assertEqual(login_html.content_type, "text/html")
+
+        # Root '/' returns 404 for raw/API probes, but 200 Web UI for browser Accept: text/html
+        self.assertEqual((await self.client.get("/")).status, 404)
+        root_browser = await self.client.get("/", headers={"Accept": "text/html,application/xhtml+xml"})
+        self.assertEqual(root_browser.status, 200)
+        self.assertEqual(root_browser.content_type, "text/html")
+        self.assertIn("Owner Admin", await root_browser.text())
+
+        create_res = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={
+                "name": "Sister",
+                "preset": "network_traffic_view",
+                "passcode": "987654",
+            },
+        )
+        self.assertEqual(create_res.status, 201)
+        u = (await create_res.json())["user"]
+        self.assertTrue(u["hasPasscode"])
+        self.assertNotIn("987654", json.dumps(u))
+
+        # Wrong passcode returns 401
+        bad = await self.client.post("/members/auth", json={"name": "Sister", "passcode": "000000"})
+        self.assertEqual(bad.status, 401)
+
+        # Correct Name + Passcode redirects to /u/{USER_KEY}
+        ok = await self.client.post("/members/auth", json={"name": "sister", "passcode": "987654"})
+        self.assertEqual(ok.status, 200)
+        ok_data = await ok.json()
+        self.assertTrue(ok_data["success"])
+        self.assertEqual(ok_data["redirect"], f"/u/{u['key']}")
+
+        # Direct Key login works too
+        ok_key = await self.client.post("/members/auth", json={"key": u["key"]})
+        self.assertEqual(ok_key.status, 200)
+        self.assertEqual((await ok_key.json())["redirect"], f"/u/{u['key']}")
+
+        # Scoped member UI page loads
+        portal = await self.client.get(ok_data["redirect"])
+        self.assertEqual(portal.status, 200)
+        self.assertIn("My Access", await portal.text())
 
 
 def run_tests():

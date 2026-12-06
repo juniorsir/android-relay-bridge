@@ -1,0 +1,2067 @@
+#!/usr/bin/env python3
+"""
+Family User Access Control, Scoped RBAC & Web Viewer Portal for Render Relay Bridge.
+
+Provides:
+- Granular capability scopes & presets (including read-only 'network_traffic_view')
+- Constant-time key authentication, expiry, enable/disable, key rotation & custom endpoint filters
+- Persistence via runtime JSON store (.family_users.json) + optional FAMILY_USERS_JSON env var
+- Self-contained, XSS-hardened HTML Admin Manager (/c/{CLI_KEY}/family)
+- Self-contained, XSS-hardened Scoped Family Viewer Portal (/u/{USER_KEY})
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+# -----------------------------------------------------------------------------
+# Scopes, Endpoints & Presets
+# -----------------------------------------------------------------------------
+
+# Mutating endpoints blocked unconditionally whenever user.read_only is True,
+# even if custom allowed_endpoints are edited manually.
+MUTATING_ENDPOINTS: Set[str] = {
+    "/api/network/moderation/block",
+    "/api/network/moderation/unblock",
+    "/api/network/moderation/service",
+    "/api/network/moderation/category",
+    "/api/network/moderation/private-dns",
+    "/api/network/private-dns",
+    "/api/network/moderation/block-screen",
+    "/api/network/block-screen",
+    "/api/network/app/block",
+    "/api/network/app/unblock",
+    "/api/adult-shield/policy",
+    "/api/adult-shield/config",
+    "/api/adult-shield/unlock",
+    "/api/adult-shield/pin",
+    "/api/adult-shield/scan",
+    "/api/apps/guard/block",
+    "/api/apps/block",
+    "/api/apps/guard/unblock",
+    "/api/apps/unblock",
+    "/api/apps/guard/uninstall",
+    "/api/apps/uninstall",
+    "/api/apps/guard/force-stop",
+    "/api/apps/force-stop",
+    "/api/apps/kill",
+    "/api/apps/guard/policy",
+    "/api/apps/policy",
+    "/api/apps/guard/settings",
+    "/api/apps/settings",
+    "/api/apps/guard/events/clear",
+    "/api/apps/events/clear",
+    "/api/apps/usage/limit/set",
+    "/api/apps/usage/limit",
+    "/api/apps/usage/limit/remove",
+    "/api/apps/apk/install",
+    "/api/apps/apk/backup",
+    "/api/app/launch",
+    "/api/app/hide",
+    "/api/app/unhide",
+    "/api/app/show",
+    "/api/shell",
+    "/api/shell/exec",
+    "/api/fs/write",
+    "/api/fs/delete",
+    "/api/ui/action",
+    "/api/accessibility/tap",
+    "/api/accessibility/swipe",
+    "/api/accessibility/key",
+    "/api/accessibility/text",
+    "/api/clipboard/set",
+    "/api/system/toggle",
+    "/api/system/action",
+    "/api/security/lockdown",
+    "/api/security/revoke",
+    "/api/security/mode",
+    "/api/security/pair/approve",
+    "/api/security/pair/deny",
+    "/api/security/pair/register",
+    "/api/pair/register",
+    "/api/media/control",
+    "/api/toast",
+    "/api/tts",
+    "/api/volume",
+    "/api/audio/volume",
+    "/api/audio/ringer_mode",
+    "/api/audio/play",
+    "/api/audio/stop",
+    "/api/audio/play_file",
+    "/api/hud/state",
+    "/api/hud/patch",
+    "/api/hud/approval",
+    "/api/hud/hide",
+    "/api/hud/reset",
+    "/api/hud/pointer",
+    "/api/hud/window/action",
+    "/api/automation/rules/add",
+    "/api/automation/rules/remove",
+    "/api/automation/rules/toggle",
+    "/api/automation/rules/test",
+    "/api/automation/rules/run",
+}
+
+SCOPE_DEFINITIONS: Dict[str, Dict[str, Any]] = {
+    "network_traffic_view": {
+        "id": "network_traffic_view",
+        "label": "Network Traffic (View Only)",
+        "category": "Network",
+        "read_only": True,
+        "description": (
+            "View live bandwidth, per-app network traffic, browsing destinations, "
+            "firewall status, domain analytics, rules, and blocked logs (read-only)."
+        ),
+        "endpoints": (
+            "/api/network",
+            "/api/network/status",
+            "/api/network/speed",
+            "/api/network/bandwidth",
+            "/api/network/apps",
+            "/api/network/per-app",
+            "/api/network/app",
+            "/api/network/app/inspect",
+            "/api/network/browsing",
+            "/api/network/connections",
+            "/api/network/moderation/status",
+            "/api/network/moderation/rules",
+            "/api/network/moderation/logs",
+            "/api/network/moderation/categories",
+            "/api/network/moderation/analytics",
+            "/api/network/moderation/inspect-site",
+            "/api/network/inspect-site",
+            "/api/network/moderation/export",
+            "/api/network/export",
+            "/api/network/logs/export",
+        ),
+    },
+    "network_diag": {
+        "id": "network_diag",
+        "label": "Network Diagnostics (Read-Only)",
+        "category": "Network",
+        "read_only": True,
+        "description": "Run non-destructive ping, DNS lookup, and port reachability checks.",
+        "endpoints": (
+            "/api/network/diag/ping",
+            "/api/network/diag/dns",
+            "/api/network/diag/port",
+        ),
+    },
+    "network_control": {
+        "id": "network_control",
+        "label": "Network & Firewall Control",
+        "category": "Network (Control)",
+        "read_only": False,
+        "description": "Block/unblock domains, IPs, and app internet access; toggle DNS filter & categories.",
+        "endpoints": (
+            "/api/network/moderation/block",
+            "/api/network/moderation/unblock",
+            "/api/network/moderation/service",
+            "/api/network/moderation/category",
+            "/api/network/moderation/private-dns",
+            "/api/network/private-dns",
+            "/api/network/moderation/block-screen",
+            "/api/network/block-screen",
+            "/api/network/app/block",
+            "/api/network/app/unblock",
+        ),
+    },
+    "device_status_view": {
+        "id": "device_status_view",
+        "label": "Device Health & Battery (View Only)",
+        "category": "Device",
+        "read_only": True,
+        "description": "View battery level, thermal/device status, sensors, and display info.",
+        "endpoints": (
+            "/api/health",
+            "/api/device",
+            "/api/battery",
+            "/api/battery/status",
+            "/api/sensors",
+            "/api/display",
+            "/api/system/status",
+        ),
+    },
+    "location_view": {
+        "id": "location_view",
+        "label": "Location Tracker (View Only)",
+        "category": "Safety",
+        "read_only": True,
+        "description": "View device GPS coordinates and timeline location history.",
+        "endpoints": (
+            "/api/location",
+            "/api/gps",
+            "/api/location/get",
+            "/api/location/live",
+            "/api/location/track",
+            "/api/gps/live",
+            "/api/vault/location",
+            "/api/timeline/location",
+        ),
+    },
+    "apps_view": {
+        "id": "apps_view",
+        "label": "Installed Apps & Usage (View Only)",
+        "category": "Apps",
+        "read_only": True,
+        "description": "View installed apps, AppGuard status/events, and daily usage stats.",
+        "endpoints": (
+            "/api/app/list",
+            "/api/apps/guard",
+            "/api/apps/guard/status",
+            "/api/apps/guard/info",
+            "/api/apps/info",
+            "/api/apps/guard/events",
+            "/api/apps/events",
+            "/api/apps/usage",
+            "/api/apps/usage/stats",
+        ),
+    },
+    "apps_control": {
+        "id": "apps_control",
+        "label": "AppGuard & Usage Limits Control",
+        "category": "Apps (Control)",
+        "read_only": False,
+        "description": "Block/unblock apps, set usage limits, force-stop, or launch apps.",
+        "endpoints": (
+            "/api/apps/guard/block",
+            "/api/apps/block",
+            "/api/apps/guard/unblock",
+            "/api/apps/unblock",
+            "/api/apps/guard/force-stop",
+            "/api/apps/force-stop",
+            "/api/apps/guard/policy",
+            "/api/apps/policy",
+            "/api/apps/usage/limit",
+            "/api/apps/usage/limit/set",
+            "/api/apps/usage/limit/remove",
+            "/api/app/launch",
+        ),
+    },
+    "security_view": {
+        "id": "security_view",
+        "label": "Security & Adult Shield (View Only)",
+        "category": "Safety",
+        "read_only": True,
+        "description": "View security shield status, Adult Shield status/logs, and unlock alerts.",
+        "endpoints": (
+            "/api/security/status",
+            "/api/adult-shield",
+            "/api/adult-shield/status",
+            "/api/network/moderation/adult-shield",
+            "/api/adult-shield/logs",
+            "/api/adult-shield/violations",
+            "/api/security/unlock/status",
+            "/api/security/unlock/logs",
+            "/api/security/intruder/status",
+        ),
+    },
+    "screen_view": {
+        "id": "screen_view",
+        "label": "Screen & UI Tree (View Only)",
+        "category": "Visual",
+        "read_only": True,
+        "description": "Capture screen snapshots or read UI hierarchy without performing taps.",
+        "endpoints": (
+            "/api/screen/capture",
+            "/api/screenshot",
+            "/api/ui/tree",
+            "/api/accessibility/inspect",
+        ),
+    },
+    "media_control": {
+        "id": "media_control",
+        "label": "Media, Volume & Toast Control",
+        "category": "Control",
+        "read_only": False,
+        "description": "Send toast notifications, TTS announcements, media play/pause, and volume changes.",
+        "endpoints": (
+            "/api/toast",
+            "/api/tts",
+            "/api/media/control",
+            "/api/volume",
+            "/api/audio/volume",
+            "/api/audio/stop",
+        ),
+    },
+    "hud_view": {
+        "id": "hud_view",
+        "label": "Agy HUD Status (View Only)",
+        "category": "HUD",
+        "read_only": True,
+        "description": "Poll HUD status and open windows read-only.",
+        "endpoints": (
+            "/api/hud/poll",
+            "/api/hud/windows",
+            "/api/hud/apps",
+        ),
+    },
+}
+
+ROLE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "network_traffic_view": {
+        "id": "network_traffic_view",
+        "label": "Network Traffic (View Only)",
+        "description": "Restricted solely to viewing network speed, per-app traffic, browsing activity, and firewall logs.",
+        "scopes": ["network_traffic_view"],
+        "read_only": True,
+    },
+    "network_observer": {
+        "id": "network_observer",
+        "label": "Network Observer + Diagnostics (View Only)",
+        "description": "View network traffic/logs plus ping, DNS, and port diagnostics.",
+        "scopes": ["network_traffic_view", "network_diag"],
+        "read_only": True,
+    },
+    "network_admin": {
+        "id": "network_admin",
+        "label": "Network & Firewall Manager",
+        "description": "View network traffic AND block/unblock domains, apps, and DNS filter categories.",
+        "scopes": ["network_traffic_view", "network_diag", "network_control"],
+        "read_only": False,
+    },
+    "location_viewer": {
+        "id": "location_viewer",
+        "label": "Location Tracker (View Only)",
+        "description": "Restricted solely to checking device GPS & timeline location.",
+        "scopes": ["location_view"],
+        "read_only": True,
+    },
+    "device_health_viewer": {
+        "id": "device_health_viewer",
+        "label": "Device & Apps Health (View Only)",
+        "description": "View battery, device health, installed apps, and app usage time.",
+        "scopes": ["device_status_view", "apps_view"],
+        "read_only": True,
+    },
+    "family_safety_viewer": {
+        "id": "family_safety_viewer",
+        "label": "Family Safety Dashboard (View Only)",
+        "description": "View network traffic, device location, device health, and security/shield logs.",
+        "scopes": ["network_traffic_view", "location_view", "device_status_view", "security_view"],
+        "read_only": True,
+    },
+}
+
+
+def validate_secret_key_format(key: str) -> Optional[str]:
+    """Validates key length, forbidden URL chars, and entropy. Returns error text or None."""
+    if not key or len(key) < 24:
+        return "Key must be at least 24 characters long."
+    if len(key) > 128:
+        return "Key must be at most 128 characters long."
+    if any(c in key for c in (" ", "\t", "\n", "\r", "/", "\\", "?", "#", "&", "%", "\0")):
+        return "Key contains forbidden whitespace or URL delimiter characters."
+    if len(set(key)) < 8:
+        return "Key has insufficient entropy (at least 8 distinct characters required)."
+    return None
+
+
+def normalize_api_endpoint(raw_endpoint: str) -> Optional[str]:
+    """
+    Strictly normalizes and sanitizes a KaVach API endpoint path.
+    Returns normalized '/api/...' lowercase path, or None if invalid/traversal attempt.
+    """
+    if not isinstance(raw_endpoint, str):
+        return None
+    ep = raw_endpoint.strip()
+    if not ep:
+        return None
+    low = ep.lower()
+    if any(bad in low for bad in ("..", "//", "\\", "\0", "?", "#", "%2e", "%2f", "%5c")):
+        return None
+    if not low.startswith("/"):
+        low = "/" + low
+    if not (low == "/api" or low.startswith("/api/")):
+        return None
+    return low.rstrip("/") or "/api"
+
+
+# -----------------------------------------------------------------------------
+# Family User Store & Authorization Engine
+# -----------------------------------------------------------------------------
+
+class FamilyUserManager:
+    """Thread-safe / asyncio-safe in-memory + disk/env manager for scoped family users."""
+
+    def __init__(
+        self,
+        store_path: str,
+        reserved_key_checker: Callable[[str], bool],
+    ):
+        self.store_path = os.path.expanduser(store_path)
+        self._is_reserved_key = reserved_key_checker
+        self.users: Dict[str, Dict[str, Any]] = {}
+        self.device_token: str = os.environ.get("DEVICE_TOKEN", "").strip()
+        self.device_token_source: str = "env" if self.device_token else ""
+        self.auto_sync_device_token: bool = os.environ.get("AUTO_SYNC_DEVICE_TOKEN", "1").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
+        self._load_initial_state()
+
+    def _load_initial_state(self) -> None:
+        # 1. Disk store (persists during container lifecycle or Render persistent disk)
+        if self.store_path and os.path.exists(self.store_path):
+            try:
+                with open(self.store_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    if not self.device_token and isinstance(raw.get("device_token"), str):
+                        tok = raw["device_token"].strip()
+                        if tok:
+                            self.device_token = tok
+                            self.device_token_source = "store"
+                    raw_users = raw.get("users")
+                    if isinstance(raw_users, list):
+                        for item in raw_users:
+                            self._ingest_user_record(item)
+                    elif isinstance(raw_users, dict):
+                        for item in raw_users.values():
+                            self._ingest_user_record(item)
+            except Exception:
+                pass
+
+        # 2. Optional FAMILY_USERS_JSON env var overrides/seeds across Render redeploys
+        env_json = os.environ.get("FAMILY_USERS_JSON", "").strip()
+        if env_json:
+            try:
+                parsed = json.loads(env_json)
+                items = parsed.values() if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                for item in items:
+                    self._ingest_user_record(item)
+            except Exception:
+                pass
+
+    def _ingest_user_record(self, item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        user_key = str(item.get("key") or item.get("user_key") or "").strip()
+        if validate_secret_key_format(user_key) is not None:
+            return
+        if self._is_reserved_key(user_key):
+            return
+        uid = str(item.get("id") or f"usr_{secrets.token_hex(6)}").strip()
+        if any(u["id"] == uid for u in self.users.values()):
+            return
+        scopes = self._sanitize_scopes(item.get("scopes") or [])
+        allowed_eps = self._sanitize_endpoint_list(item.get("allowed_endpoints") or [])
+        denied_eps = self._sanitize_endpoint_list(item.get("denied_endpoints") or [])
+        if not scopes and not allowed_eps:
+            scopes = ["network_traffic_view"]
+        read_only = self._resolve_read_only(scopes, item.get("read_only", item.get("readOnly")))
+        now = time.time()
+        self.users[uid] = {
+            "id": uid,
+            "name": self._sanitize_name(item.get("name") or "Family Member"),
+            "key": user_key,
+            "preset": str(item.get("preset") or ""),
+            "scopes": scopes,
+            "allowed_endpoints": allowed_eps,
+            "denied_endpoints": denied_eps,
+            "read_only": read_only,
+            "enabled": bool(item.get("enabled", True)),
+            "passcode_salt": str(item.get("passcode_salt") or ""),
+            "passcode_hash": str(item.get("passcode_hash") or ""),
+            "created_at": float(item.get("created_at", now)),
+            "expires_at": float(item["expires_at"]) if item.get("expires_at") else None,
+            "last_seen": float(item["last_seen"]) if item.get("last_seen") else None,
+            "request_count": int(item.get("request_count", 0)),
+        }
+
+    def _save_state(self) -> None:
+        if not self.store_path:
+            return
+        try:
+            parent = os.path.dirname(self.store_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            payload = {
+                "device_token": self.device_token,
+                "users": list(self.users.values()),
+            }
+            tmp_path = f"{self.store_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, self.store_path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sanitize_name(raw: Any) -> str:
+        text = str(raw or "").strip()
+        text = "".join(ch for ch in text if ch.isprintable() and ch not in "\r\n\t")
+        return text[:64] or "Family Member"
+
+    @staticmethod
+    def _sanitize_scopes(raw_scopes: Any) -> List[str]:
+        if isinstance(raw_scopes, str):
+            raw_list = [s.strip() for s in raw_scopes.split(",") if s.strip()]
+        elif isinstance(raw_scopes, (list, tuple, set)):
+            raw_list = [str(s).strip() for s in raw_scopes if str(s).strip()]
+        else:
+            raw_list = []
+        valid: List[str] = []
+        for s in raw_list:
+            if s in SCOPE_DEFINITIONS and s not in valid:
+                valid.append(s)
+        return valid
+
+    @staticmethod
+    def _sanitize_endpoint_list(raw_eps: Any) -> List[str]:
+        if isinstance(raw_eps, str):
+            raw_list = [s.strip() for s in raw_eps.split(",") if s.strip()]
+        elif isinstance(raw_eps, (list, tuple, set)):
+            raw_list = [str(s).strip() for s in raw_eps if str(s).strip()]
+        else:
+            raw_list = []
+        out: List[str] = []
+        for item in raw_list:
+            norm = normalize_api_endpoint(item)
+            if norm and norm not in out:
+                out.append(norm)
+        return out
+
+    @staticmethod
+    def _resolve_read_only(scopes: List[str], requested: Any = None) -> bool:
+        has_write_scope = any(not SCOPE_DEFINITIONS[s]["read_only"] for s in scopes if s in SCOPE_DEFINITIONS)
+        if requested is not None:
+            if bool(requested):
+                return True
+            return not has_write_scope
+        return not has_write_scope
+
+    @staticmethod
+    def _hash_passcode(passcode: str, salt: Optional[str] = None) -> Tuple[str, str]:
+        clean = str(passcode or "").strip()
+        if not clean:
+            return "", ""
+        use_salt = salt or secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), use_salt.encode("utf-8"), 100_000).hex()
+        return use_salt, digest
+
+    @staticmethod
+    def _verify_passcode(passcode: str, salt: str, expected_hash: str) -> bool:
+        if not passcode or not salt or not expected_hash:
+            return False
+        _, cand_hash = FamilyUserManager._hash_passcode(passcode, salt)
+        return hmac.compare_digest(cand_hash.encode("utf-8"), expected_hash.encode("utf-8"))
+
+    def authenticate_member_credentials(self, name: str, passcode: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Authenticates a member by Name + Passcode without user enumeration."""
+        clean_name = self._sanitize_name(name).lower()
+        clean_pass = str(passcode or "").strip()
+        if not clean_name or not clean_pass:
+            return None, "invalid"
+        matched: Optional[Dict[str, Any]] = None
+        for u in list(self.users.values()):
+            u_salt = str(u.get("passcode_salt") or "")
+            u_hash = str(u.get("passcode_hash") or "")
+            name_ok = hmac.compare_digest(clean_name.encode("utf-8"), u["name"].strip().lower().encode("utf-8"))
+            pass_ok = self._verify_passcode(clean_pass, u_salt, u_hash)
+            if name_ok and pass_ok:
+                matched = u
+        if matched is None:
+            return None, "invalid"
+        if not matched.get("enabled", True):
+            return None, "disabled"
+        exp = matched.get("expires_at")
+        if exp is not None and time.time() > float(exp):
+            return None, "expired"
+        return matched, "ok"
+
+    def _generate_unique_key(self) -> str:
+        for _ in range(16):
+            cand = f"fam_{secrets.token_hex(20)}"
+            if self._is_reserved_key(cand):
+                continue
+            if any(hmac.compare_digest(cand.encode("utf-8"), u["key"].encode("utf-8")) for u in self.users.values()):
+                continue
+            return cand
+        raise RuntimeError("Failed to generate unique family key")
+
+    def authenticate_key(self, candidate: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """
+        Constant-time scan across all family users.
+        Returns (user_dict_or_None, reason_code).
+        reason_code is one of: 'ok', 'invalid', 'disabled', 'expired'.
+        """
+        if not candidate or len(candidate) < 24:
+            return None, "invalid"
+        cand_bytes = candidate.encode("utf-8")
+        matched: Optional[Dict[str, Any]] = None
+        for u in list(self.users.values()):
+            if hmac.compare_digest(cand_bytes, u["key"].encode("utf-8")):
+                matched = u
+        if matched is None:
+            return None, "invalid"
+        if not matched.get("enabled", True):
+            return None, "disabled"
+        exp = matched.get("expires_at")
+        if exp is not None and time.time() > float(exp):
+            return None, "expired"
+        return matched, "ok"
+
+    def effective_allowed_endpoints(self, user: Dict[str, Any]) -> Set[str]:
+        allowed: Set[str] = set()
+        for scope_id in user.get("scopes", []):
+            sdef = SCOPE_DEFINITIONS.get(scope_id)
+            if sdef:
+                allowed.update(sdef["endpoints"])
+        for ep in user.get("allowed_endpoints", []):
+            norm = normalize_api_endpoint(ep)
+            if norm:
+                allowed.add(norm)
+        for denied in user.get("denied_endpoints", []):
+            allowed.discard(denied)
+        if user.get("read_only", True):
+            allowed.difference_update(MUTATING_ENDPOINTS)
+        return allowed
+
+    def authorize_request(
+        self,
+        user: Dict[str, Any],
+        endpoint: str,
+        method: str = "GET",
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, str]:
+        """Enforces endpoint allowlist, read-only guards, and anti-mutation checks."""
+        norm = normalize_api_endpoint(endpoint)
+        if not norm:
+            return False, "Invalid API endpoint"
+
+        allowed = self.effective_allowed_endpoints(user)
+        if user.get("read_only", True):
+            if norm in MUTATING_ENDPOINTS:
+                return False, f"403 Forbidden: Read-only access — '{norm}' is a restricted control endpoint."
+            if method.upper() not in ("GET", "POST"):
+                return False, f"403 Forbidden: Read-only access — HTTP method {method} is not allowed."
+            # Prevent query/payload action overrides on dual-purpose paths
+            if isinstance(payload, dict):
+                act = str(payload.get("action", "")).strip().lower()
+                if act in ("block", "unblock", "clear", "delete", "remove", "reset", "start", "stop", "enable", "disable"):
+                    return False, f"403 Forbidden: Read-only access — action '{act}' is forbidden."
+
+        if norm not in allowed:
+            scopes_str = ", ".join(user.get("scopes", [])) or "none"
+            return False, f"Forbidden: endpoint '{norm}' is outside granted scopes ({scopes_str})."
+
+        return True, "ok"
+
+    def mark_user_activity(self, user_id: str) -> None:
+        u = self.users.get(user_id)
+        if u is not None:
+            u["last_seen"] = time.time()
+            u["request_count"] = int(u.get("request_count", 0)) + 1
+
+    def create_user(self, body: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        if len(self.users) >= 64:
+            return None, "Maximum family user limit (64) reached."
+
+        name = self._sanitize_name(body.get("name") or "Family Member")
+        preset_id = str(body.get("preset") or "").strip()
+        scopes = self._sanitize_scopes(body.get("scopes") or [])
+        allowed_eps = self._sanitize_endpoint_list(body.get("allowed_endpoints") or body.get("allowedEndpoints") or [])
+        denied_eps = self._sanitize_endpoint_list(body.get("denied_endpoints") or body.get("deniedEndpoints") or [])
+
+        if preset_id:
+            if preset_id not in ROLE_PRESETS:
+                return None, f"Unknown preset '{preset_id}'."
+            preset = ROLE_PRESETS[preset_id]
+            for s in preset["scopes"]:
+                if s not in scopes:
+                    scopes.append(s)
+
+        if not scopes and not allowed_eps:
+            preset_id = preset_id or "network_traffic_view"
+            scopes = ["network_traffic_view"]
+
+        custom_key = str(body.get("key") or body.get("user_key") or "").strip()
+        if custom_key:
+            err = validate_secret_key_format(custom_key)
+            if err:
+                return None, err
+            if self._is_reserved_key(custom_key):
+                return None, "Family key cannot match PHONE_KEY or CLI_KEY."
+            if any(hmac.compare_digest(custom_key.encode("utf-8"), u["key"].encode("utf-8")) for u in self.users.values()):
+                return None, "A user with this key already exists."
+            user_key = custom_key
+        else:
+            user_key = self._generate_unique_key()
+
+        req_ro = body.get("read_only") if "read_only" in body else body.get("readOnly")
+        if preset_id in ROLE_PRESETS and req_ro is None and not scopes:
+            req_ro = ROLE_PRESETS[preset_id]["read_only"]
+        read_only = self._resolve_read_only(scopes, req_ro)
+
+        exp_hours_raw = body.get("expires_in_hours") if "expires_in_hours" in body else body.get("expiresInHours")
+        expires_at: Optional[float] = None
+        if exp_hours_raw not in (None, "", 0, "0"):
+            try:
+                hrs = float(exp_hours_raw)
+                if hrs <= 0:
+                    return None, "expires_in_hours must be positive."
+                expires_at = time.time() + (hrs * 3600.0)
+            except (TypeError, ValueError):
+                return None, "Invalid expires_in_hours value."
+
+        passcode_raw = str(body.get("passcode") or "").strip()
+        if passcode_raw and len(passcode_raw) < 4:
+            return None, "Passcode must be at least 4 characters (or leave blank)."
+        p_salt, p_hash = self._hash_passcode(passcode_raw) if passcode_raw else ("", "")
+
+        uid = f"usr_{secrets.token_hex(6)}"
+        now = time.time()
+        record = {
+            "id": uid,
+            "name": name,
+            "key": user_key,
+            "preset": preset_id,
+            "scopes": scopes,
+            "allowed_endpoints": allowed_eps,
+            "denied_endpoints": denied_eps,
+            "read_only": read_only,
+            "enabled": bool(body.get("enabled", True)),
+            "passcode_salt": p_salt,
+            "passcode_hash": p_hash,
+            "created_at": now,
+            "expires_at": expires_at,
+            "last_seen": None,
+            "request_count": 0,
+        }
+        self.users[uid] = record
+        self._save_state()
+        return copy.deepcopy(record), None
+
+    def update_user(self, uid: str, body: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        rec = self.users.get(uid)
+        if rec is None:
+            return None, "Family user not found."
+
+        if "name" in body:
+            rec["name"] = self._sanitize_name(body.get("name"))
+        if "enabled" in body:
+            rec["enabled"] = bool(body.get("enabled"))
+        if "preset" in body and body["preset"]:
+            pid = str(body["preset"]).strip()
+            if pid not in ROLE_PRESETS:
+                return None, f"Unknown preset '{pid}'."
+            rec["preset"] = pid
+            if "scopes" not in body:
+                rec["scopes"] = list(ROLE_PRESETS[pid]["scopes"])
+        if "scopes" in body:
+            rec["scopes"] = self._sanitize_scopes(body.get("scopes"))
+        if "allowed_endpoints" in body or "allowedEndpoints" in body:
+            raw_a = body.get("allowed_endpoints") if "allowed_endpoints" in body else body.get("allowedEndpoints")
+            rec["allowed_endpoints"] = self._sanitize_endpoint_list(raw_a)
+        if "denied_endpoints" in body or "deniedEndpoints" in body:
+            raw_d = body.get("denied_endpoints") if "denied_endpoints" in body else body.get("deniedEndpoints")
+            rec["denied_endpoints"] = self._sanitize_endpoint_list(raw_d)
+
+        if not rec["scopes"] and not rec["allowed_endpoints"]:
+            return None, "User must have at least one scope or allowed endpoint."
+
+        req_ro = body.get("read_only") if "read_only" in body else body.get("readOnly")
+        rec["read_only"] = self._resolve_read_only(
+            rec["scopes"],
+            req_ro if ("read_only" in body or "readOnly" in body) else rec.get("read_only"),
+        )
+
+        if "expires_in_hours" in body or "expiresInHours" in body:
+            exp_raw = body.get("expires_in_hours") if "expires_in_hours" in body else body.get("expiresInHours")
+            if exp_raw in (None, "", 0, "0"):
+                rec["expires_at"] = None
+            else:
+                try:
+                    hrs = float(exp_raw)
+                    if hrs <= 0:
+                        return None, "expires_in_hours must be positive."
+                    rec["expires_at"] = time.time() + (hrs * 3600.0)
+                except (TypeError, ValueError):
+                    return None, "Invalid expires_in_hours value."
+
+        if "passcode" in body:
+            p_raw = str(body.get("passcode") or "").strip()
+            if p_raw:
+                if len(p_raw) < 4:
+                    return None, "Passcode must be at least 4 characters."
+                p_salt, p_hash = self._hash_passcode(p_raw)
+                rec["passcode_salt"] = p_salt
+                rec["passcode_hash"] = p_hash
+            else:
+                rec["passcode_salt"] = ""
+                rec["passcode_hash"] = ""
+
+        self._save_state()
+        return copy.deepcopy(rec), None
+
+    def rotate_user_key(self, uid: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        rec = self.users.get(uid)
+        if rec is None:
+            return None, "Family user not found."
+        rec["key"] = self._generate_unique_key()
+        self._save_state()
+        return copy.deepcopy(rec), None
+
+    def delete_user(self, uid: str) -> bool:
+        if uid not in self.users:
+            return False
+        del self.users[uid]
+        self._save_state()
+        return True
+
+    def set_device_token(self, token: str, source: str = "admin") -> None:
+        clean = str(token or "").strip()
+        self.device_token = clean
+        self.device_token_source = source if clean else ""
+        self._save_state()
+
+    def maybe_auto_sync_device_token(self, token: str) -> None:
+        clean = str(token or "").strip()
+        if not self.auto_sync_device_token or not clean:
+            return
+        if clean != self.device_token and self.device_token_source != "env":
+            self.device_token = clean
+            self.device_token_source = "auto_sync"
+            self._save_state()
+
+    def resolve_phone_token(self, caller_token: str = "") -> str:
+        clean = str(caller_token or "").strip()
+        return clean or self.device_token
+
+    def device_token_status(self) -> Dict[str, Any]:
+        tok = self.device_token
+        masked = f"{tok[:10]}...{tok[-4:]}" if len(tok) > 16 else ("(set)" if tok else "")
+        return {
+            "configured": bool(tok),
+            "source": self.device_token_source or "none",
+            "autoSync": self.auto_sync_device_token,
+            "masked": masked,
+        }
+
+    def serialize_user_for_admin(self, rec: Dict[str, Any], base_url: str = "") -> Dict[str, Any]:
+        allowed = sorted(self.effective_allowed_endpoints(rec))
+        portal_path = f"/u/{rec['key']}"
+        api_path = f"/u/{rec['key']}/api"
+        expired = bool(rec.get("expires_at") is not None and time.time() > float(rec["expires_at"]))
+        return {
+            "id": rec["id"],
+            "name": rec["name"],
+            "key": rec["key"],
+            "preset": rec.get("preset", ""),
+            "scopes": list(rec.get("scopes", [])),
+            "allowedEndpoints": list(rec.get("allowed_endpoints", [])),
+            "deniedEndpoints": list(rec.get("denied_endpoints", [])),
+            "effectiveEndpointsCount": len(allowed),
+            "effectiveEndpoints": allowed,
+            "readOnly": bool(rec.get("read_only", True)),
+            "enabled": bool(rec.get("enabled", True)),
+            "hasPasscode": bool(rec.get("passcode_hash")),
+            "expired": expired,
+            "createdAt": rec.get("created_at"),
+            "expiresAt": rec.get("expires_at"),
+            "lastSeen": rec.get("last_seen"),
+            "requestCount": rec.get("request_count", 0),
+            "portalPath": portal_path,
+            "apiPath": api_path,
+            "portalUrl": f"{base_url}{portal_path}" if base_url else portal_path,
+            "apiUrl": f"{base_url}{api_path}" if base_url else api_path,
+        }
+
+    def serialize_user_for_member(self, rec: Dict[str, Any], phone_online: bool) -> Dict[str, Any]:
+        allowed = sorted(self.effective_allowed_endpoints(rec))
+        return {
+            "success": True,
+            "id": rec["id"],
+            "name": rec["name"],
+            "scopes": list(rec.get("scopes", [])),
+            "scopeLabels": [
+                SCOPE_DEFINITIONS[s]["label"] for s in rec.get("scopes", []) if s in SCOPE_DEFINITIONS
+            ],
+            "readOnly": bool(rec.get("read_only", True)),
+            "allowedEndpoints": allowed,
+            "expiresAt": rec.get("expires_at"),
+            "phoneConnected": phone_online,
+            "deviceTokenConfigured": bool(self.device_token),
+        }
+
+    def export_env_json(self) -> str:
+        compact = []
+        for u in self.users.values():
+            compact.append({
+                "id": u["id"],
+                "name": u["name"],
+                "key": u["key"],
+                "preset": u.get("preset", ""),
+                "scopes": u.get("scopes", []),
+                "allowed_endpoints": u.get("allowed_endpoints", []),
+                "denied_endpoints": u.get("denied_endpoints", []),
+                "read_only": u.get("read_only", True),
+                "enabled": u.get("enabled", True),
+                "passcode_salt": u.get("passcode_salt", ""),
+                "passcode_hash": u.get("passcode_hash", ""),
+                "expires_at": u.get("expires_at"),
+            })
+        return json.dumps(compact, separators=(",", ":"))
+
+
+# -----------------------------------------------------------------------------
+# HTML Dashboards (Zero external dependencies, strict XSS escaping)
+# -----------------------------------------------------------------------------
+
+DASHBOARD_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "script-src 'unsafe-inline'; "
+    "connect-src 'self' wss: ws:; "
+    "img-src 'self' data:; "
+    "frame-ancestors 'none'"
+)
+
+
+def render_admin_family_html() -> str:
+    """Renders the Owner Admin Family & Scoped Access Manager (/c/{CLI_KEY}/family)."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KaVach Render Relay — Family Access Manager</title>
+<style>
+  :root {
+    --bg:#0b101b; --card:#131b2e; --card2:#18233b; --border:#24324f;
+    --text:#e6edf7; --muted:#93a4c3; --accent:#38bdf8; --ok:#22c55e;
+    --warn:#f59e0b; --danger:#ef4444; --chip:#1f2c47;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+  .wrap{max-width:1080px;margin:0 auto;padding:18px}
+  header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+  h1{font-size:1.3rem;margin:0;display:flex;align-items:center;gap:10px}
+  .sub{color:var(--muted);font-size:0.86rem;margin-top:4px}
+  .pills{display:flex;flex-wrap:wrap;gap:8px}
+  .pill{padding:5px 11px;border-radius:999px;font-size:0.78rem;font-weight:600;background:var(--card2);border:1px solid var(--border)}
+  .pill.ok{border-color:rgba(34,197,94,.45);color:#86efac}
+  .pill.bad{border-color:rgba(239,68,68,.45);color:#fca5a5}
+  .pill.warn{border-color:rgba(245,158,11,.45);color:#fde68a}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+  @media(max-width:860px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px}
+  .card h2{margin:0 0 10px 0;font-size:1.05rem}
+  label{display:block;font-size:0.82rem;color:var(--muted);margin:10px 0 4px}
+  input[type=text],input[type=number],input[type=password],select,textarea{
+    width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--border);
+    background:#0c1322;color:var(--text);font-size:0.9rem
+  }
+  .scopes{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-top:8px}
+  .scope-item{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:9px;display:flex;gap:8px;align-items:flex-start;cursor:pointer}
+  .scope-item input{margin-top:3px;accent-color:var(--accent)}
+  .scope-title{font-size:0.84rem;font-weight:600}
+  .scope-desc{font-size:0.74rem;color:var(--muted)}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  button{border:0;border-radius:9px;padding:9px 14px;font-weight:600;font-size:0.85rem;cursor:pointer;background:var(--accent);color:#06121f}
+  button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border)}
+  button.warn{background:rgba(245,158,11,.16);color:#fde68a;border:1px solid rgba(245,158,11,.4)}
+  button.danger{background:rgba(239,68,68,.16);color:#fca5a5;border:1px solid rgba(239,68,68,.4)}
+  button.sm{padding:6px 10px;font-size:0.78rem}
+  .user-card{background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:13px;margin-bottom:10px}
+  .user-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+  .user-name{font-weight:700;font-size:0.98rem}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+  .chip{font-size:0.74rem;padding:3px 8px;border-radius:999px;background:var(--chip);border:1px solid var(--border);color:#cbd5e1}
+  .chip.ro{border-color:rgba(56,189,248,.45);color:#7dd3fc}
+  .linkbox{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#0c1322;border:1px solid var(--border);border-radius:9px;padding:8px 10px;margin-top:8px;font-family:monospace;font-size:0.78rem;word-break:break-all}
+  .toast{position:fixed;right:16px;bottom:16px;background:#16243d;border:1px solid var(--accent);color:var(--text);padding:10px 14px;border-radius:10px;font-size:0.86rem;display:none;z-index:50}
+  .mono{font-family:monospace;font-size:0.8rem}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>KaVach Render Relay — Family Access Control</h1>
+      <div class="sub">Create scoped links for family members (e.g. View-Only Network Traffic) without sharing your CLI or Phone keys.</div>
+    </div>
+    <div class="pills">
+      <a href="/members" target="_blank" rel="noopener" class="pill" style="text-decoration:none;color:#7dd3fc">Member Sign-In UI (/members) &nearr;</a>
+      <span id="phonePill" class="pill">Checking phone...</span>
+      <span id="tokPill" class="pill">Checking device token...</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1. Create Family User</h2>
+      <label for="uName">Display Name</label>
+      <input id="uName" type="text" placeholder="e.g. Mom, Brother, Network Guest" maxlength="64">
+
+      <label for="uPreset">Access Preset</label>
+      <select id="uPreset">
+        <option value="network_traffic_view">Network Traffic (View Only) — Recommended</option>
+        <option value="network_observer">Network Observer + Diagnostics (View Only)</option>
+        <option value="family_safety_viewer">Family Safety Dashboard (View Only)</option>
+        <option value="location_viewer">Location Tracker (View Only)</option>
+        <option value="device_health_viewer">Device &amp; Apps Health (View Only)</option>
+        <option value="network_admin">Network &amp; Firewall Manager (Read + Control)</option>
+        <option value="">Custom Scopes</option>
+      </select>
+
+      <label>Granted Scopes</label>
+      <div id="scopeList" class="scopes"></div>
+
+      <div class="row" style="margin-top:10px">
+        <div style="flex:1;min-width:170px">
+          <label for="uPasscode" style="margin-top:0">Member Sign-In Passcode (optional)</label>
+          <input id="uPasscode" type="text" placeholder="e.g. 482910 (min 4 chars)" maxlength="32">
+        </div>
+        <div style="flex:1;min-width:170px">
+          <label for="uExpiry" style="margin-top:0">Auto-Expire (hours, optional)</label>
+          <input id="uExpiry" type="number" min="1" step="1" placeholder="Never">
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:12px">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
+          <input id="uReadOnly" type="checkbox" checked> Enforce Read-Only Guard
+        </label>
+      </div>
+
+      <label for="uCustomEps">Extra Allowed Endpoints (optional, comma-separated)</label>
+      <input id="uCustomEps" type="text" placeholder="/api/network/status, /api/network/apps">
+
+      <div class="row" style="margin-top:14px">
+        <button id="createBtn" type="button">Create Family User &amp; Generate Link</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Delegated Phone Auth Token</h2>
+      <div class="sub">
+        When Strict Auth is enabled on your phone, family viewer browsers need the relay to attach a paired KaVach token on the server-side tunnel (never exposed to family browsers).
+        It also auto-syncs automatically whenever you run any authenticated <code>send_cmd.py</code> request through this Render URL.
+      </div>
+      <label for="devToken">KaVach Device Token (from <code>~/.aura_token</code>)</label>
+      <input id="devToken" type="password" placeholder="aura_cli_...">
+      <div class="row" style="margin-top:10px">
+        <button id="saveTokBtn" type="button">Save &amp; Verify Token</button>
+        <button id="clearTokBtn" type="button" class="sec">Clear Stored Token</button>
+      </div>
+      <div id="tokInfo" class="sub" style="margin-top:8px"></div>
+
+      <hr style="border:0;border-top:1px solid var(--border);margin:16px 0">
+      <h2>3. Render Free-Tier Persistence Export</h2>
+      <div class="sub">Copy <code>FAMILY_USERS_JSON</code> to Render Dashboard &rarr; Environment if you want created users to persist across container sleep/redeploys.</div>
+      <div class="row" style="margin-top:10px">
+        <button id="exportBtn" type="button" class="sec">Load Export Env JSON</button>
+        <button id="copyExportBtn" type="button" class="sec">Copy JSON</button>
+      </div>
+      <textarea id="exportBox" class="mono" rows="3" readonly placeholder="Click Load Export Env JSON..."></textarea>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h2 style="margin:0">Active Family Users (<span id="userCount">0</span>)</h2>
+      <button id="refreshBtn" type="button" class="sec sm">Refresh</button>
+    </div>
+    <div id="usersList"></div>
+  </section>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  })[c]);
+  const pathParts = window.location.pathname.replace(/\\/+$/, '').split('/');
+  const familyIdx = pathParts.indexOf('family');
+  const baseCli = familyIdx >= 0 ? pathParts.slice(0, familyIdx).join('/') : pathParts.slice(0, -1).join('/');
+  const api = (p) => `${baseCli}/family${p}`;
+
+  let presets = {};
+  let scopes = {};
+
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(window.__t);
+    window.__t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  }
+
+  async function req(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok && !data.error) throw new Error(`HTTP ${res.status}`);
+    if (data.success === false && data.error) throw new Error(data.error);
+    return data;
+  }
+
+  function applyPresetToCheckboxes(presetId) {
+    const p = presets[presetId];
+    if (!p) return;
+    const set = new Set(p.scopes || []);
+    document.querySelectorAll('.scope-cb').forEach((cb) => {
+      cb.checked = set.has(cb.value);
+    });
+    document.getElementById('uReadOnly').checked = !!p.read_only;
+  }
+
+  function renderScopeBoxes() {
+    const box = document.getElementById('scopeList');
+    box.innerHTML = Object.values(scopes).map((s) => `
+      <label class="scope-item">
+        <input class="scope-cb" type="checkbox" value="${esc(s.id)}">
+        <div>
+          <div class="scope-title">${esc(s.label)}</div>
+          <div class="scope-desc">${esc(s.description)}</div>
+        </div>
+      </label>
+    `).join('');
+    applyPresetToCheckboxes(document.getElementById('uPreset').value);
+  }
+
+  function renderUsers(users) {
+    document.getElementById('userCount').textContent = users.length;
+    const list = document.getElementById('usersList');
+    if (!users.length) {
+      list.innerHTML = '<div class="sub">No family users created yet. Use the form above to generate a restricted viewer link.</div>';
+      return;
+    }
+    const origin = window.location.origin;
+    list.innerHTML = users.map((u) => {
+      const portalFull = origin + u.portalPath;
+      const apiFull = origin + u.apiPath;
+      const statusChip = !u.enabled
+        ? '<span class="chip" style="color:#fca5a5">Paused</span>'
+        : (u.expired ? '<span class="chip" style="color:#fde68a">Expired</span>'
+        : '<span class="chip" style="color:#86efac">Active</span>');
+      const roChip = u.readOnly ? '<span class="chip ro">VIEW ONLY</span>' : '<span class="chip" style="color:#fde68a">CONTROL ENABLED</span>';
+      const passChip = u.hasPasscode ? '<span class="chip" style="color:#a5b4fc">PASSCODE LOGIN</span>' : '';
+      const scopeChips = (u.scopes || []).map((s) => `<span class="chip">${esc(s)}</span>`).join('');
+      const meta = `Requests: ${esc(u.requestCount || 0)} | Endpoints: ${esc(u.effectiveEndpointsCount || 0)}`;
+      return `
+        <div class="user-card" data-id="${esc(u.id)}">
+          <div class="user-head">
+            <div>
+              <span class="user-name">${esc(u.name)}</span>
+              <span class="sub" style="margin-left:8px">${meta}</span>
+            </div>
+            <div class="row">
+              <a href="${esc(u.portalPath)}" target="_blank" rel="noopener"><button type="button" class="sm">Open UI</button></a>
+              <button type="button" class="sec sm copy-btn" data-copy="${esc(portalFull)}">Copy Link</button>
+              <button type="button" class="sec sm toggle-btn" data-id="${esc(u.id)}" data-enabled="${u.enabled ? '1' : '0'}">${u.enabled ? 'Disable' : 'Enable'}</button>
+              <button type="button" class="warn sm rotate-btn" data-id="${esc(u.id)}">Rotate Key</button>
+              <button type="button" class="danger sm del-btn" data-id="${esc(u.id)}">Delete</button>
+            </div>
+          </div>
+          <div class="chips">${statusChip}${roChip}${passChip}${scopeChips}</div>
+          <div class="linkbox">
+            <span style="color:var(--muted)">Portal:</span>
+            <a href="${esc(u.portalPath)}" target="_blank" rel="noopener" style="color:#7dd3fc">${esc(portalFull)}</a>
+          </div>
+          <div class="linkbox">
+            <span style="color:var(--muted)">CLI/API:</span>
+            <span>${esc(apiFull)}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function refreshAll() {
+    try {
+      const [scData, usrData, healthData] = await Promise.all([
+        req(api('/scopes')),
+        req(api('/users')),
+        req(`${baseCli}/health`),
+      ]);
+      presets = scData.presets || {};
+      scopes = scData.scopes || {};
+      if (!document.querySelector('.scope-cb')) renderScopeBoxes();
+      renderUsers(usrData.users || []);
+      const phonePill = document.getElementById('phonePill');
+      if (healthData.phoneConnected) {
+        phonePill.textContent = 'Phone Online';
+        phonePill.className = 'pill ok';
+      } else {
+        phonePill.textContent = 'Phone Offline';
+        phonePill.className = 'pill bad';
+      }
+      const tokPill = document.getElementById('tokPill');
+      const dt = usrData.deviceToken || {};
+      if (dt.configured) {
+        tokPill.textContent = `Device Token Ready (${dt.source})`;
+        tokPill.className = 'pill ok';
+        document.getElementById('tokInfo').textContent = `Configured (${dt.source}): ${dt.masked}`;
+      } else {
+        tokPill.textContent = 'No Device Token Bound';
+        tokPill.className = 'pill warn';
+        document.getElementById('tokInfo').textContent = 'No device token stored yet. Paste ~/.aura_token or run send_cmd.py once.';
+      }
+    } catch (e) {
+      toast('Error: ' + e.message);
+    }
+  }
+
+  document.getElementById('uPreset').addEventListener('change', (e) => applyPresetToCheckboxes(e.target.value));
+  document.getElementById('refreshBtn').addEventListener('click', refreshAll);
+
+  document.getElementById('createBtn').addEventListener('click', async () => {
+    try {
+      const name = document.getElementById('uName').value.trim() || 'Family Member';
+      const preset = document.getElementById('uPreset').value;
+      const selectedScopes = [...document.querySelectorAll('.scope-cb:checked')].map((c) => c.value);
+      const readOnly = document.getElementById('uReadOnly').checked;
+      const exp = document.getElementById('uExpiry').value.trim();
+      const passcode = document.getElementById('uPasscode').value.trim();
+      const customEps = document.getElementById('uCustomEps').value.trim();
+      const body = { name, preset, scopes: selectedScopes, read_only: readOnly };
+      if (exp) body.expires_in_hours = Number(exp);
+      if (passcode) body.passcode = passcode;
+      if (customEps) body.allowed_endpoints = customEps;
+      const res = await req(api('/users'), { method: 'POST', body: JSON.stringify(body) });
+      document.getElementById('uName').value = '';
+      document.getElementById('uPasscode').value = '';
+      toast(`Created "${res.user.name}"`);
+      await refreshAll();
+    } catch (e) {
+      toast('Create failed: ' + e.message);
+    }
+  });
+
+  document.getElementById('saveTokBtn').addEventListener('click', async () => {
+    try {
+      const deviceToken = document.getElementById('devToken').value.trim();
+      if (!deviceToken) return toast('Enter a device token first');
+      const res = await req(api('/device-token'), {
+        method: 'POST',
+        body: JSON.stringify({ deviceToken, verify: true }),
+      });
+      document.getElementById('devToken').value = '';
+      toast(res.verified ? 'Device token verified & saved!' : 'Device token saved (phone offline, skipped live verify)');
+      await refreshAll();
+    } catch (e) {
+      toast('Token save failed: ' + e.message);
+    }
+  });
+
+  document.getElementById('clearTokBtn').addEventListener('click', async () => {
+    try {
+      await req(api('/device-token'), { method: 'POST', body: JSON.stringify({ deviceToken: '' }) });
+      toast('Stored device token cleared');
+      await refreshAll();
+    } catch (e) {
+      toast('Error: ' + e.message);
+    }
+  });
+
+  document.getElementById('exportBtn').addEventListener('click', async () => {
+    try {
+      const res = await req(api('/export-env'));
+      document.getElementById('exportBox').value = res.FAMILY_USERS_JSON || '[]';
+      toast('Exported FAMILY_USERS_JSON');
+    } catch (e) {
+      toast('Export failed: ' + e.message);
+    }
+  });
+
+  document.getElementById('copyExportBtn').addEventListener('click', async () => {
+    const val = document.getElementById('exportBox').value;
+    if (!val) return;
+    try { await navigator.clipboard.writeText(val); toast('Copied FAMILY_USERS_JSON'); } catch { toast('Copy failed'); }
+  });
+
+  document.getElementById('usersList').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    const id = btn.getAttribute('data-id');
+    try {
+      if (btn.classList.contains('copy-btn')) {
+        await navigator.clipboard.writeText(btn.getAttribute('data-copy'));
+        return toast('Viewer link copied!');
+      }
+      if (btn.classList.contains('toggle-btn')) {
+        const enabled = btn.getAttribute('data-enabled') !== '1';
+        await req(api(`/users/${id}/update`), { method: 'POST', body: JSON.stringify({ enabled }) });
+        toast(enabled ? 'User enabled' : 'User paused');
+        return await refreshAll();
+      }
+      if (btn.classList.contains('rotate-btn')) {
+        await req(api(`/users/${id}/rotate`), { method: 'POST', body: '{}' });
+        toast('Key rotated (old link revoked)');
+        return await refreshAll();
+      }
+      if (btn.classList.contains('del-btn')) {
+        await req(api(`/users/${id}/delete`), { method: 'POST', body: '{}' });
+        toast('User deleted');
+        return await refreshAll();
+      }
+    } catch (e) {
+      toast('Action failed: ' + e.message);
+    }
+  });
+
+  refreshAll();
+})();
+</script>
+</body>
+</html>"""
+
+
+def render_member_login_html() -> str:
+    """Renders the Member Sign-In UI (/members) supporting Access Key or Name + Passcode."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KaVach Family Members — Sign In</title>
+<style>
+  :root {
+    --bg:#070b14; --card:#101829; --card2:#16223a; --border:#243352;
+    --text:#e8eef8; --muted:#93a4c3; --accent:#38bdf8; --ok:#22c55e; --bad:#ef4444;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;
+    font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+    background:radial-gradient(circle at top,#13213e 0%,var(--bg) 58%);color:var(--text);
+  }
+  .box{width:100%;max-width:440px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:22px;box-shadow:0 18px 48px rgba(0,0,0,.45)}
+  h1{margin:0;font-size:1.3rem}
+  .sub{color:var(--muted);font-size:0.85rem;margin-top:4px;margin-bottom:16px}
+  .mode-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:16px}
+  .mtab{padding:9px 6px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--muted);font-weight:600;font-size:0.8rem;cursor:pointer}
+  .mtab.active{background:var(--accent);color:#06121f;border-color:var(--accent)}
+  label{display:block;font-size:0.82rem;color:var(--muted);margin:10px 0 4px}
+  input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#09101d;color:var(--text);font-size:0.92rem}
+  button.primary{width:100%;margin-top:16px;padding:11px;border:0;border-radius:10px;background:var(--accent);color:#06121f;font-weight:700;font-size:0.92rem;cursor:pointer}
+  .err{margin-top:12px;padding:9px 11px;border-radius:9px;background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.4);color:#fca5a5;font-size:0.83rem;display:none}
+  .note{margin-top:14px;font-size:0.78rem;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>KaVach Web Portal</h1>
+  <div class="sub">Members: sign in to view your permitted dashboard. Owners: manage family access.</div>
+
+  <div class="mode-tabs">
+    <button id="tabCreds" type="button" class="mtab active">Name &amp; PIN</button>
+    <button id="tabKey" type="button" class="mtab">Member Key</button>
+    <button id="tabOwner" type="button" class="mtab">Owner Admin</button>
+  </div>
+
+  <form id="loginForm">
+    <div id="credsFields">
+      <label for="mName">Member Name</label>
+      <input id="mName" type="text" autocomplete="username" placeholder="e.g. Mom, Brother">
+      <label for="mPass">Passcode</label>
+      <input id="mPass" type="password" autocomplete="current-password" placeholder="Enter your passcode">
+    </div>
+    <div id="keyFields" style="display:none">
+      <label for="mKey">Access Key or Viewer URL</label>
+      <input id="mKey" type="password" placeholder="fam_... or https://.../u/fam_...">
+    </div>
+    <div id="ownerFields" style="display:none">
+      <label for="oCliKey">Owner CLI_KEY</label>
+      <input id="oCliKey" type="password" placeholder="Your Render CLI_KEY">
+    </div>
+    <button id="subBtn" type="submit" class="primary">Open Dashboard</button>
+  </form>
+
+  <div id="errBox" class="err"></div>
+  <div class="note">Access is strictly scoped by the device owner. Only permitted sections will be shown.</div>
+</div>
+
+<script>
+(() => {
+  let mode = 'creds';
+  const tabCreds = document.getElementById('tabCreds');
+  const tabKey = document.getElementById('tabKey');
+  const tabOwner = document.getElementById('tabOwner');
+  const credsFields = document.getElementById('credsFields');
+  const keyFields = document.getElementById('keyFields');
+  const ownerFields = document.getElementById('ownerFields');
+  const errBox = document.getElementById('errBox');
+
+  function setMode(next) {
+    mode = next;
+    tabCreds.classList.toggle('active', mode === 'creds');
+    tabKey.classList.toggle('active', mode === 'key');
+    tabOwner.classList.toggle('active', mode === 'owner');
+    credsFields.style.display = mode === 'creds' ? 'block' : 'none';
+    keyFields.style.display = mode === 'key' ? 'block' : 'none';
+    ownerFields.style.display = mode === 'owner' ? 'block' : 'none';
+    errBox.style.display = 'none';
+  }
+
+  tabCreds.addEventListener('click', () => setMode('creds'));
+  tabKey.addEventListener('click', () => setMode('key'));
+  tabOwner.addEventListener('click', () => setMode('owner'));
+
+  function extractKey(raw, prefixRegex) {
+    const s = String(raw || '').trim();
+    const m = s.match(prefixRegex);
+    return m ? m[1] : s;
+  }
+
+  document.getElementById('loginForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    errBox.style.display = 'none';
+    try {
+      if (mode === 'owner') {
+        const cliKey = extractKey(document.getElementById('oCliKey').value, /\\/c\\/([^/?#\\s]+)/);
+        if (!cliKey) throw new Error('Enter your Render CLI_KEY');
+        const h = await fetch(`/c/${encodeURIComponent(cliKey)}/health`);
+        if (!h.ok) throw new Error(`Invalid CLI_KEY (HTTP ${h.status})`);
+        window.location.assign(`/c/${encodeURIComponent(cliKey)}/family`);
+        return;
+      }
+      const body = mode === 'creds'
+        ? { name: document.getElementById('mName').value.trim(), passcode: document.getElementById('mPass').value.trim() }
+        : { key: extractKey(document.getElementById('mKey').value, /\\/(?:u|f)\\/([^/?#\\s]+)/) };
+      const res = await fetch('/members/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success || !data.redirect) {
+        throw new Error(data.error || `Sign-in failed (HTTP ${res.status})`);
+      }
+      window.location.assign(data.redirect);
+    } catch (e) {
+      errBox.textContent = e.message;
+      errBox.style.display = 'block';
+    }
+  });
+})();
+</script>
+</body>
+</html>"""
+
+
+def render_family_portal_html() -> str:
+    """
+    Renders the Scoped Family Member Console (/u/{USER_KEY}).
+    Fetches /me dynamically so ONLY panels & actions matching granted scopes render.
+    """
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KaVach Member Dashboard</title>
+<style>
+  :root {
+    --bg:#070b14; --card:#101829; --card2:#16223a; --border:#233252;
+    --text:#e8eef8; --muted:#93a4c3; --accent:#38bdf8; --accent2:#818cf8;
+    --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+  .wrap{max-width:1160px;margin:0 auto;padding:16px}
+  header{
+    display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;
+    background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 16px;margin-bottom:14px
+  }
+  .brand{display:flex;align-items:center;gap:12px}
+  .avatar{
+    width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent2));
+    color:#05101d;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0
+  }
+  h1{font-size:1.15rem;margin:0}
+  .sub{color:var(--muted);font-size:0.82rem}
+  .badges{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+  .badge{padding:4px 10px;border-radius:999px;font-size:0.75rem;font-weight:600;background:var(--card2);border:1px solid var(--border);text-decoration:none;color:var(--text)}
+  .badge.ro{border-color:rgba(56,189,248,.5);color:#7dd3fc}
+  .badge.ctrl{border-color:rgba(245,158,11,.5);color:#fde68a}
+  .badge.ok{border-color:rgba(34,197,94,.5);color:#86efac}
+  .badge.bad{border-color:rgba(239,68,68,.5);color:#fca5a5}
+  .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;flex:1}
+  .tab{padding:8px 13px;border-radius:10px;background:var(--card);border:1px solid var(--border);color:var(--muted);cursor:pointer;font-size:0.83rem;font-weight:600}
+  .tab.active{background:var(--accent);color:#06121f;border-color:var(--accent)}
+  select,input{padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--card);color:var(--text);font-size:0.84rem}
+  button{padding:8px 13px;border-radius:9px;border:0;background:var(--accent);color:#06121f;font-weight:600;font-size:0.83rem;cursor:pointer}
+  button.sec{background:var(--card2);color:var(--text);border:1px solid var(--border)}
+  button.warn{background:rgba(245,158,11,.16);color:#fde68a;border:1px solid rgba(245,158,11,.4)}
+  button.danger{background:rgba(239,68,68,.16);color:#fca5a5;border:1px solid rgba(239,68,68,.4)}
+  button.sm{padding:5px 9px;font-size:0.76rem}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px}
+  .stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px}
+  .stat-k{font-size:0.75rem;color:var(--muted)}
+  .stat-v{font-size:1.12rem;font-weight:700;margin-top:3px;word-break:break-word}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:860px){.grid2{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:14px}
+  .card h2{margin:0 0 10px 0;font-size:0.98rem;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .spark{display:flex;align-items:flex-end;gap:4px;height:68px;padding:8px;background:#09101d;border:1px solid var(--border);border-radius:10px}
+  .spark-col{flex:1;min-width:6px;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;height:100%}
+  .bar-rx{background:var(--accent);border-radius:3px 3px 0 0;min-height:2px}
+  .bar-tx{background:var(--accent2);border-radius:0 0 2px 2px;min-height:1px;opacity:.85}
+  .prog{height:7px;background:#09101d;border-radius:999px;overflow:hidden;border:1px solid var(--border);margin-top:4px}
+  .prog-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+  table{width:100%;border-collapse:collapse;font-size:0.82rem}
+  th,td{padding:8px 6px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:0.74rem;text-transform:uppercase}
+  tr.clickable{cursor:pointer}
+  tr.clickable:hover{background:rgba(56,189,248,.07)}
+  .banner{padding:11px 14px;border-radius:10px;margin-bottom:14px;background:rgba(245,158,11,.13);border:1px solid rgba(245,158,11,.4);color:#fde68a;display:none}
+  .mono{font-family:monospace;font-size:0.78rem;word-break:break-all}
+  .tbl-wrap{overflow-x:auto}
+  .modal-bg{position:fixed;inset:0;background:rgba(2,6,15,.76);display:none;align-items:center;justify-content:center;padding:16px;z-index:60}
+  .modal{width:100%;max-width:680px;max-height:85vh;overflow-y:auto;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+  .toast{position:fixed;right:16px;bottom:16px;background:#16243d;border:1px solid var(--accent);color:var(--text);padding:10px 14px;border-radius:10px;font-size:0.84rem;display:none;z-index:70}
+  .shot{max-width:100%;max-height:70vh;border-radius:10px;border:1px solid var(--border);display:block;margin:0 auto}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div id="avatar" class="avatar">M</div>
+      <div>
+        <h1 id="title">Member Portal</h1>
+        <div id="scopeDesc" class="sub">Loading permissions...</div>
+      </div>
+    </div>
+    <div class="badges">
+      <span id="roBadge" class="badge ro">VIEW ONLY</span>
+      <span id="expBadge" class="badge" style="display:none"></span>
+      <span id="phoneBadge" class="badge">Connecting...</span>
+      <button id="permBtn" type="button" class="sec sm">My Access</button>
+      <a href="/members" class="badge">Switch Member</a>
+    </div>
+  </header>
+
+  <div id="warnBanner" class="banner"></div>
+
+  <div class="toolbar">
+    <div id="tabs" class="tabs"></div>
+    <input id="filterInput" type="text" placeholder="Filter app or domain...">
+    <select id="autoRefresh">
+      <option value="0">Auto-Refresh: Off</option>
+      <option value="5000" selected>Every 5s</option>
+      <option value="15000">Every 15s</option>
+    </select>
+    <button id="refreshBtn" type="button">Refresh</button>
+  </div>
+
+  <div id="content"></div>
+</div>
+
+<div id="modalBg" class="modal-bg">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <strong id="modalTitle">Details</strong>
+      <button id="modalClose" type="button" class="sec sm">Close</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  })[c]);
+  const fmtBytes = (n) => {
+    const v = Number(n || 0);
+    if (v < 1024) return `${v} B`;
+    if (v < 1048576) return `${(v/1024).toFixed(1)} KB`;
+    if (v < 1073741824) return `${(v/1048576).toFixed(2)} MB`;
+    return `${(v/1073741824).toFixed(2)} GB`;
+  };
+  const baseUser = window.location.pathname.replace(/\\/+$/, '');
+  const uUrl = (p) => `${baseUser}${p}`;
+
+  let profile = null;
+  let activeTab = '';
+  let timer = null;
+  const speedHistory = [];
+
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(window.__t);
+    window.__t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  }
+
+  function showModal(title, html) {
+    document.getElementById('modalTitle').textContent = title;
+    document.getElementById('modalBody').innerHTML = html;
+    document.getElementById('modalBg').style.display = 'flex';
+  }
+  document.getElementById('modalClose').addEventListener('click', () => {
+    document.getElementById('modalBg').style.display = 'none';
+  });
+  document.getElementById('modalBg').addEventListener('click', (ev) => {
+    if (ev.target.id === 'modalBg') ev.target.style.display = 'none';
+  });
+
+  async function apiGet(ep) {
+    const res = await fetch(uUrl(ep), { headers: { 'Accept': 'application/json' } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function apiPost(ep, body = {}) {
+    const res = await fetch(uUrl(ep), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function setWarn(msg) {
+    const el = document.getElementById('warnBanner');
+    if (!msg) { el.style.display = 'none'; return; }
+    el.textContent = msg;
+    el.style.display = 'block';
+  }
+
+  function hasScope(name) {
+    return (profile?.scopes || []).includes(name);
+  }
+  function hasEp(ep) {
+    return (profile?.allowedEndpoints || []).includes(ep);
+  }
+
+  function availableTabs() {
+    const out = [];
+    if (hasScope('network_traffic_view') || hasScope('network_control') || hasEp('/api/network/status')) {
+      out.push({ id: 'net_overview', label: 'Network & Speed' });
+      if (hasEp('/api/network/apps')) out.push({ id: 'net_apps', label: 'Per-App Traffic' });
+      if (hasEp('/api/network/browsing') || hasEp('/api/network/moderation/analytics')) {
+        out.push({ id: 'net_browsing', label: 'Browsing & Domains' });
+      }
+      if (hasEp('/api/network/moderation/logs') || hasEp('/api/network/moderation/rules')) {
+        out.push({ id: 'net_logs', label: 'Traffic & Filter Logs' });
+      }
+    }
+    if (hasScope('network_control') && !profile.readOnly) {
+      out.push({ id: 'net_ctrl', label: 'Firewall Controls' });
+    }
+    if (hasScope('network_diag') || hasEp('/api/network/diag/ping')) {
+      out.push({ id: 'net_diag', label: 'Diagnostics' });
+    }
+    if (hasScope('location_view') || hasEp('/api/location')) {
+      out.push({ id: 'location', label: 'Location' });
+    }
+    if (hasScope('device_status_view') || hasScope('apps_view') || hasScope('apps_control')) {
+      out.push({ id: 'device', label: 'Device & Apps' });
+    }
+    if (hasScope('security_view')) out.push({ id: 'security', label: 'Security & Shield' });
+    if (hasScope('screen_view')) out.push({ id: 'screen', label: 'Screen View' });
+    if ((hasScope('media_control') && !profile.readOnly) || hasScope('hud_view')) {
+      out.push({ id: 'hud_media', label: 'Media & HUD' });
+    }
+    if (!out.length) out.push({ id: 'custom', label: 'Allowed Endpoints' });
+    return out;
+  }
+
+  function renderTabs() {
+    const tabs = availableTabs();
+    if (!tabs.some((t) => t.id === activeTab)) activeTab = tabs[0].id;
+    document.getElementById('tabs').innerHTML = tabs.map((t) =>
+      `<button type="button" class="tab ${t.id === activeTab ? 'active' : ''}" data-tab="${esc(t.id)}">${esc(t.label)}</button>`
+    ).join('');
+  }
+
+  function renderSparkline() {
+    const maxVal = Math.max(1, ...speedHistory.map((x) => x.rx + x.tx));
+    return speedHistory.map((pt) => {
+      const hRx = Math.max(4, Math.round((pt.rx / maxVal) * 46));
+      const hTx = Math.max(2, Math.round((pt.tx / maxVal) * 20));
+      return `<div class="spark-col" title="RX ${fmtBytes(pt.rx)}/s | TX ${fmtBytes(pt.tx)}/s">
+        <div class="bar-rx" style="height:${hRx}px"></div>
+        <div class="bar-tx" style="height:${hTx}px"></div>
+      </div>`;
+    }).join('');
+  }
+
+  async function inspectApp(pkg) {
+    try {
+      const res = await apiPost('/api/network/app/inspect', { target: pkg, limit: 35 });
+      const conns = res.connections || res.recentDomains || res.domains || [];
+      showModal(`App Traffic — ${res.appName || pkg}`, `
+        <div class="sub mono" style="margin-bottom:10px">${esc(res.packageName || pkg)}</div>
+        <div class="stats">
+          <div class="stat"><div class="stat-k">Download</div><div class="stat-v">${esc(res.rxFormatted || fmtBytes(res.rxBytes || 0))}</div></div>
+          <div class="stat"><div class="stat-k">Upload</div><div class="stat-v">${esc(res.txFormatted || fmtBytes(res.txBytes || 0))}</div></div>
+        </div>
+        ${conns.length ? `<div class="tbl-wrap"><table><thead><tr><th>Destination</th><th>Details</th></tr></thead><tbody>
+          ${conns.map((c) => `<tr><td class="mono">${esc(c.domain || c.host || c.remoteIp || JSON.stringify(c))}</td><td>${esc(c.status || c.port || '')}</td></tr>`).join('')}
+        </tbody></table></div>` : `<pre class="mono">${esc(JSON.stringify(res, null, 2))}</pre>`}
+      `);
+    } catch (e) {
+      toast('Inspect failed: ' + e.message);
+    }
+  }
+
+  async function loadTab() {
+    if (!profile) return;
+    if (!profile.phoneConnected) {
+      setWarn('Phone is currently offline from the Render bridge. Waiting for device reconnect...');
+    } else if (!profile.deviceTokenConfigured) {
+      setWarn('Phone connected, waiting for owner to bind a delegated device token in /c/<CLI_KEY>/family.');
+    } else {
+      setWarn('');
+    }
+
+    const q = document.getElementById('filterInput').value.trim().toLowerCase();
+    const el = document.getElementById('content');
+    try {
+      if (activeTab === 'net_overview') {
+        const [net, spd, mod] = await Promise.all([
+          apiGet('/api/network/status'),
+          apiGet('/api/network/speed').catch(() => ({})),
+          apiGet('/api/network/moderation/status').catch(() => ({})),
+        ]);
+        const rxRate = Number(spd.rxBytesPerSec || spd.downloadBps || 0);
+        const txRate = Number(spd.txBytesPerSec || spd.uploadBps || 0);
+        speedHistory.push({ rx: rxRate, tx: txRate });
+        if (speedHistory.length > 28) speedHistory.shift();
+        el.innerHTML = `
+          <div class="stats">
+            <div class="stat"><div class="stat-k">Connection</div><div class="stat-v">${esc(net.transport || net.networkType || (net.isWifi ? 'Wi-Fi' : 'Active'))}</div></div>
+            <div class="stat"><div class="stat-k">Live Download / Upload</div><div class="stat-v">${esc(spd.downloadFormatted || fmtBytes(rxRate)+'/s')} / ${esc(spd.uploadFormatted || fmtBytes(txRate)+'/s')}</div></div>
+            <div class="stat"><div class="stat-k">DNS Firewall</div><div class="stat-v">${mod.isVpnActive ? 'ACTIVE' : 'Standby'}</div></div>
+            <div class="stat"><div class="stat-k">Intercepted / Blocked</div><div class="stat-v">${esc(mod.totalIntercepted ?? 0)} / ${esc(mod.totalBlocked ?? 0)}</div></div>
+            <div class="stat"><div class="stat-k">Private DNS</div><div class="stat-v">${esc(mod.privateDnsMode || 'Default')}</div></div>
+          </div>
+          <div class="card">
+            <h2>Live Throughput History <span class="sub">Blue = RX | Purple = TX</span></h2>
+            <div class="spark">${renderSparkline()}</div>
+          </div>
+          <div class="card">
+            <h2>Network Station Details</h2>
+            <div class="tbl-wrap"><table><tbody>
+              <tr><th>SSID / Carrier</th><td>${esc(net.ssid || net.carrierName || '—')}</td></tr>
+              <tr><th>IP / Link Speed</th><td>${esc(net.ipAddress || '—')} (${esc(net.linkSpeedMbps ?? spd.linkSpeedMbps ?? '—')} Mbps)</td></tr>
+              <tr><th>Total Session RX / TX</th><td>${fmtBytes(spd.totalRxBytes || net.totalRxBytes || 0)} / ${fmtBytes(spd.totalTxBytes || net.totalTxBytes || 0)}</td></tr>
+              <tr><th>Active Filter Categories</th><td>${esc((mod.enabledCategories || []).join(', ') || 'None')}</td></tr>
+            </tbody></table></div>
+          </div>`;
+      } else if (activeTab === 'net_apps') {
+        const data = await apiGet('/api/network/apps?top=40');
+        const appsAll = data.apps || data.topApps || [];
+        const maxAppBytes = Math.max(1, ...appsAll.map((a) => Number(a.rxBytes || a.receivedBytes || 0) + Number(a.txBytes || a.transmittedBytes || 0)));
+        const apps = appsAll.filter((a) => !q || JSON.stringify(a).toLowerCase().includes(q));
+        el.innerHTML = `
+          <div class="card">
+            <h2>Per-App Network Traffic (${apps.length}) <span class="sub">Tap an app row to inspect traffic</span></h2>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>App</th><th>Traffic Share</th><th>Download (RX)</th><th>Upload (TX)</th><th>Status</th></tr></thead>
+              <tbody>
+                ${apps.map((a) => {
+                  const tot = Number(a.rxBytes || a.receivedBytes || 0) + Number(a.txBytes || a.transmittedBytes || 0);
+                  const pct = Math.min(100, Math.round((tot / maxAppBytes) * 100));
+                  const pkg = a.packageName || a.appName || '';
+                  return `<tr class="clickable app-row" data-pkg="${esc(pkg)}">
+                    <td><strong>${esc(a.appName || a.name || 'Unknown')}</strong><div class="mono sub">${esc(a.packageName || '')}</div></td>
+                    <td style="min-width:110px"><div class="prog"><div class="prog-fill" style="width:${pct}%"></div></div></td>
+                    <td>${esc(a.rxFormatted || fmtBytes(a.rxBytes || a.receivedBytes || 0))}</td>
+                    <td>${esc(a.txFormatted || fmtBytes(a.txBytes || a.transmittedBytes || 0))}</td>
+                    <td>${a.isBlocked ? 'Blocked' : (a.isForeground ? 'Foreground' : 'Monitored')}</td>
+                  </tr>`;
+                }).join('') || '<tr><td colspan="5" class="sub">No matching app traffic reported.</td></tr>'}
+              </tbody>
+            </table></div>
+          </div>`;
+      } else if (activeTab === 'net_browsing') {
+        const [br, ana] = await Promise.all([
+          apiGet('/api/network/browsing?limit=40').catch(() => ({})),
+          apiGet('/api/network/moderation/analytics?top=25').catch(() => ({})),
+        ]);
+        const feed = (br.browsingFeed || br.recentDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        const top = (ana.topBlockedDomains || ana.topDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        el.innerHTML = `
+          ${hasEp('/api/network/moderation/inspect-site') ? `
+          <div class="card">
+            <h2>Site Safety &amp; Metadata Check</h2>
+            <div class="row">
+              <input id="siteCheckInput" type="text" placeholder="Enter domain or URL (e.g. example.com)" style="flex:1;min-width:220px">
+              <button id="siteCheckBtn" type="button">Inspect Site</button>
+            </div>
+            <div id="siteCheckOut" class="mono sub" style="margin-top:8px"></div>
+          </div>` : ''}
+          <div class="card">
+            <h2>Active Browsing &amp; Connections</h2>
+            <div class="sub" style="margin-bottom:8px">Foreground: ${esc(br.foregroundAppName || 'None')} ${br.foregroundActiveUrl ? ' — ' + esc(br.foregroundActiveUrl) : ''}</div>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>Time</th><th>App</th><th>Domain / Destination</th><th>Action</th></tr></thead>
+              <tbody>
+                ${feed.map((f) => `<tr>
+                  <td>${esc(f.formattedTime || f.time || '—')}</td>
+                  <td>${esc(f.appName || f.packageName || '—')}</td>
+                  <td class="mono">${esc(f.domain || f.host || f.url || f.remoteIp || '—')}</td>
+                  <td>${esc(f.status || f.action || (f.blocked ? 'BLOCKED' : 'ALLOWED'))}</td>
+                </tr>`).join('') || '<tr><td colspan="4" class="sub">No recent browsing feed events.</td></tr>'}
+              </tbody>
+            </table></div>
+          </div>
+          <div class="card">
+            <h2>Top Domains / Hits</h2>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>Domain</th><th>Hits</th></tr></thead>
+              <tbody>
+                ${top.map((d) => `<tr><td class="mono">${esc(d.domain || d.host)}</td><td>${esc(d.hits ?? d.blockedCount ?? d.count ?? 0)}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No domain analytics yet.</td></tr>'}
+              </tbody>
+            </table></div>
+          </div>`;
+      } else if (activeTab === 'net_logs') {
+        const [logsRes, rulesRes, catsRes] = await Promise.all([
+          apiGet('/api/network/moderation/logs?limit=50').catch(() => ({})),
+          apiGet('/api/network/moderation/rules').catch(() => ({})),
+          apiGet('/api/network/moderation/categories').catch(() => ({})),
+        ]);
+        const logs = (logsRes.logs || logsRes.events || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        const domains = (rulesRes.domains || []).filter((x) => !q || String(x).toLowerCase().includes(q));
+        const cats = catsRes.categories || [];
+        el.innerHTML = `
+          <div class="card">
+            <h2>DNS Filter Categories</h2>
+            <div class="row">${cats.map((c) => `<span class="badge ${c.enabled ? 'ok' : ''}">${esc(c.category)}: ${c.enabled ? 'ON' : 'OFF'} (${esc(c.domainCount || 0)})</span>`).join('') || '<span class="sub">Unavailable</span>'}</div>
+          </div>
+          <div class="card">
+            <h2>Recent Moderation &amp; Traffic Logs (${logs.length})</h2>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>Time</th><th>Target</th><th>Result / Details</th></tr></thead>
+              <tbody>
+                ${logs.map((l) => `<tr>
+                  <td>${esc(l.formattedTime || l.time || '—')}</td>
+                  <td class="mono">${esc(l.domain || l.target || l.host || '—')}</td>
+                  <td>${esc(l.action || l.reason || l.details || 'LOG')}</td>
+                </tr>`).join('') || '<tr><td colspan="3" class="sub">No moderation logs recorded yet.</td></tr>'}
+              </tbody>
+            </table></div>
+          </div>
+          <div class="card">
+            <h2>Blocked Rules (${domains.length} domains)</h2>
+            <div class="mono">${domains.map(esc).join(', ') || 'None'}</div>
+          </div>`;
+      } else if (activeTab === 'net_ctrl') {
+        el.innerHTML = `
+          <div class="grid2">
+            <div class="card">
+              <h2>Domain / Site Firewall</h2>
+              <div class="row">
+                <input id="ctrlDomain" type="text" placeholder="domain.com or IP" style="flex:1">
+                <button id="blkDomBtn" type="button" class="danger">Block</button>
+                <button id="unblkDomBtn" type="button" class="sec">Unblock</button>
+              </div>
+            </div>
+            <div class="card">
+              <h2>Per-App Internet Access</h2>
+              <div class="row">
+                <input id="ctrlApp" type="text" placeholder="App name or package" style="flex:1">
+                <button id="blkAppBtn" type="button" class="danger">Block App Net</button>
+                <button id="unblkAppBtn" type="button" class="sec">Unblock</button>
+              </div>
+            </div>
+          </div>`;
+      } else if (activeTab === 'net_diag') {
+        el.innerHTML = `
+          <div class="card">
+            <h2>Network Diagnostics (Read-Only)</h2>
+            <div class="row">
+              <input id="diagTarget" type="text" value="8.8.8.8" placeholder="Host or domain" style="flex:1;min-width:180px">
+              <button id="pingBtn" type="button">Ping</button>
+              <button id="dnsBtn" type="button" class="sec">DNS Lookup</button>
+              <input id="diagPort" type="number" value="443" style="width:90px">
+              <button id="portBtn" type="button" class="sec">Port Check</button>
+            </div>
+            <pre id="diagOut" class="mono" style="margin-top:10px;white-space:pre-wrap"></pre>
+          </div>`;
+      } else if (activeTab === 'location') {
+        const loc = await apiGet('/api/location');
+        const lat = loc.latitude ?? loc.lat;
+        const lon = loc.longitude ?? loc.lon ?? loc.lng;
+        el.innerHTML = `
+          <div class="card">
+            <h2>Device Location (Read-Only)</h2>
+            <div class="tbl-wrap"><table><tbody>
+              <tr><th>Latitude</th><td>${esc(lat ?? '—')}</td></tr>
+              <tr><th>Longitude</th><td>${esc(lon ?? '—')}</td></tr>
+              <tr><th>Accuracy</th><td>${esc(loc.accuracyMeters ?? loc.accuracy ?? '—')} m</td></tr>
+              <tr><th>Provider</th><td>${esc(loc.provider || '—')}</td></tr>
+            </tbody></table></div>
+            ${(lat != null && lon != null) ? `<div style="margin-top:10px"><a class="badge ro" href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lon)}#map=16/${encodeURIComponent(lat)}/${encodeURIComponent(lon)}" target="_blank" rel="noopener noreferrer">Open in OpenStreetMap &nearr;</a></div>` : ''}
+          </div>`;
+      } else if (activeTab === 'device') {
+        const [bat, apps] = await Promise.all([
+          hasEp('/api/battery') ? apiGet('/api/battery').catch(() => null) : Promise.resolve(null),
+          hasEp('/api/apps/usage') ? apiGet('/api/apps/usage').catch(() => null) : Promise.resolve(null),
+        ]);
+        const usageList = apps ? (apps.apps || apps.usageStats || []).slice(0, 30) : [];
+        el.innerHTML = `
+          ${bat ? `<div class="card"><h2>Battery &amp; Device Health</h2><pre class="mono">${esc(JSON.stringify(bat, null, 2))}</pre></div>` : ''}
+          ${apps ? `<div class="card"><h2>App Usage Summary</h2><div class="tbl-wrap"><table>
+            <thead><tr><th>App</th><th>Usage</th></tr></thead>
+            <tbody>${usageList.map((u) => `<tr><td>${esc(u.appName || u.packageName)}</td><td>${esc(u.totalTimeFormatted || u.usageMinutes || u.totalTimeMs || '—')}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No usage data</td></tr>'}</tbody>
+          </table></div></div>` : ''}`;
+      } else if (activeTab === 'security') {
+        const [sec, shield] = await Promise.all([
+          apiGet('/api/security/status').catch(() => ({})),
+          apiGet('/api/adult-shield/status').catch(() => ({})),
+        ]);
+        el.innerHTML = `<div class="card"><h2>Security &amp; Shield Status (View Only)</h2>
+          <pre class="mono">${esc(JSON.stringify({ security: sec, adultShield: shield }, null, 2))}</pre></div>`;
+      } else if (activeTab === 'screen') {
+        const cap = await apiGet('/api/screen/capture');
+        const b64 = cap.imageBase64 || cap.base64 || cap.screenshot || '';
+        el.innerHTML = `
+          <div class="card">
+            <h2>Screen Snapshot (View Only) <button id="capAgainBtn" type="button" class="sm">Capture Now</button></h2>
+            ${b64 ? `<img class="shot" src="data:image/jpeg;base64,${esc(b64)}" alt="Device Screen">` : `<pre class="mono">${esc(JSON.stringify(cap, null, 2))}</pre>`}
+          </div>`;
+      } else if (activeTab === 'hud_media') {
+        const hud = hasScope('hud_view') ? await apiGet('/api/hud/windows').catch(() => ({})) : {};
+        el.innerHTML = `
+          ${hasScope('media_control') && !profile.readOnly ? `
+          <div class="card">
+            <h2>Send Toast &amp; Media Control</h2>
+            <div class="row">
+              <input id="toastMsg" type="text" placeholder="Message for phone screen" style="flex:1">
+              <button id="sendToastBtn" type="button">Send Toast</button>
+              <button id="mediaPlayBtn" type="button" class="sec">Play/Pause</button>
+            </div>
+          </div>` : ''}
+          ${hasScope('hud_view') ? `<div class="card"><h2>Agy HUD Windows</h2><pre class="mono">${esc(JSON.stringify(hud, null, 2))}</pre></div>` : ''}`;
+      } else {
+        el.innerHTML = `<div class="card"><h2>Permitted Endpoints</h2>
+          <div class="mono">${(profile.allowedEndpoints || []).map(esc).join('<br>')}</div></div>`;
+      }
+    } catch (e) {
+      el.innerHTML = `<div class="card"><div style="color:#fca5a5">${esc(e.message)}</div></div>`;
+    }
+  }
+
+  async function init() {
+    try {
+      profile = await apiGet('/me');
+      document.getElementById('title').textContent = `${profile.name} — Member Portal`;
+      document.getElementById('avatar').textContent = (profile.name || 'M').slice(0, 1).toUpperCase();
+      document.getElementById('scopeDesc').textContent = 'Access: ' + ((profile.scopeLabels || []).join(', ') || 'Custom');
+      const roEl = document.getElementById('roBadge');
+      roEl.textContent = profile.readOnly ? 'VIEW ONLY' : 'SCOPED CONTROL';
+      roEl.className = 'badge ' + (profile.readOnly ? 'ro' : 'ctrl');
+      if (profile.expiresAt) {
+        const expEl = document.getElementById('expBadge');
+        expEl.style.display = 'inline-block';
+        expEl.textContent = 'Expires: ' + new Date(profile.expiresAt * 1000).toLocaleString();
+      }
+      const pb = document.getElementById('phoneBadge');
+      pb.textContent = profile.phoneConnected ? 'Phone Online' : 'Phone Offline';
+      pb.className = 'badge ' + (profile.phoneConnected ? 'ok' : 'bad');
+      renderTabs();
+      await loadTab();
+      resetTimer();
+    } catch (e) {
+      setWarn('Access Error: ' + e.message);
+    }
+  }
+
+  function resetTimer() {
+    clearInterval(timer);
+    const ms = Number(document.getElementById('autoRefresh').value || 0);
+    if (ms > 0) timer = setInterval(async () => {
+      try { profile = await apiGet('/me'); } catch {}
+      await loadTab();
+    }, ms);
+  }
+
+  document.getElementById('permBtn').addEventListener('click', () => {
+    if (!profile) return;
+    showModal('Your Granted Access & Scopes', `
+      <div class="sub" style="margin-bottom:8px">Mode: <strong>${profile.readOnly ? 'Strict View Only (Mutations Blocked)' : 'Scoped Control Enabled'}</strong></div>
+      <div style="margin-bottom:10px"><strong>Scopes:</strong> ${(profile.scopeLabels || []).map((s) => `<span class="badge ro">${esc(s)}</span>`).join(' ') || 'Custom'}</div>
+      <div><strong>Permitted API Endpoints (${(profile.allowedEndpoints || []).length}):</strong></div>
+      <div class="mono" style="margin-top:6px;line-height:1.6">${(profile.allowedEndpoints || []).map(esc).join('<br>')}</div>
+    `);
+  });
+
+  document.getElementById('tabs').addEventListener('click', (ev) => {
+    const b = ev.target.closest('.tab');
+    if (!b) return;
+    activeTab = b.getAttribute('data-tab');
+    renderTabs();
+    loadTab();
+  });
+  document.getElementById('refreshBtn').addEventListener('click', async () => {
+    try { profile = await apiGet('/me'); } catch {}
+    await loadTab();
+  });
+  document.getElementById('autoRefresh').addEventListener('change', resetTimer);
+  document.getElementById('filterInput').addEventListener('input', () => loadTab());
+
+  document.getElementById('content').addEventListener('click', async (ev) => {
+    const appRow = ev.target.closest('.app-row');
+    if (appRow) return inspectApp(appRow.getAttribute('data-pkg'));
+    const id = ev.target?.id;
+    try {
+      if (id === 'siteCheckBtn') {
+        const tgt = document.getElementById('siteCheckInput').value.trim();
+        if (!tgt) return;
+        const r = await apiPost('/api/network/moderation/inspect-site', { target: tgt });
+        document.getElementById('siteCheckOut').textContent = JSON.stringify(r, null, 2);
+      } else if (id === 'blkDomBtn' || id === 'unblkDomBtn') {
+        const d = document.getElementById('ctrlDomain').value.trim();
+        if (!d) return toast('Enter a domain or IP');
+        const ep = id === 'blkDomBtn' ? '/api/network/moderation/block' : '/api/network/moderation/unblock';
+        await apiPost(ep, { domain: d });
+        toast(id === 'blkDomBtn' ? `Blocked ${d}` : `Unblocked ${d}`);
+      } else if (id === 'blkAppBtn' || id === 'unblkAppBtn') {
+        const a = document.getElementById('ctrlApp').value.trim();
+        if (!a) return toast('Enter an app name or package');
+        const ep = id === 'blkAppBtn' ? '/api/network/app/block' : '/api/network/app/unblock';
+        await apiPost(ep, { target: a });
+        toast(id === 'blkAppBtn' ? `App blocked: ${a}` : `App unblocked: ${a}`);
+      } else if (id === 'pingBtn' || id === 'dnsBtn' || id === 'portBtn') {
+        const host = document.getElementById('diagTarget').value.trim();
+        const port = Number(document.getElementById('diagPort').value || 443);
+        const ep = id === 'pingBtn' ? '/api/network/diag/ping' : (id === 'dnsBtn' ? '/api/network/diag/dns' : '/api/network/diag/port');
+        const body = id === 'dnsBtn' ? { domain: host } : (id === 'portBtn' ? { host, port } : { host, count: 3 });
+        const r = await apiPost(ep, body);
+        document.getElementById('diagOut').textContent = JSON.stringify(r, null, 2);
+      } else if (id === 'capAgainBtn') {
+        await loadTab();
+      } else if (id === 'sendToastBtn') {
+        const msg = document.getElementById('toastMsg').value.trim();
+        if (!msg) return;
+        await apiPost('/api/toast', { message: msg });
+        toast('Toast sent to device');
+      } else if (id === 'mediaPlayBtn') {
+        await apiPost('/api/media/control', { action: 'play_pause' });
+        toast('Media toggle sent');
+      }
+    } catch (e) {
+      toast('Error: ' + e.message);
+    }
+  });
+
+  init();
+})();
+</script>
+</body>
+</html>"""

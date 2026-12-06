@@ -28,8 +28,19 @@ import re
 import sys
 import time
 import uuid
-from typing import Optional, Union, Dict, Any, Set, List
+from typing import Optional, Union, Dict, Any, Set, List, Tuple
 from aiohttp import web, WSMsgType
+
+from family_portal import (
+    DASHBOARD_CSP,
+    FamilyUserManager,
+    ROLE_PRESETS,
+    SCOPE_DEFINITIONS,
+    normalize_api_endpoint,
+    render_admin_family_html,
+    render_family_portal_html,
+    render_member_login_html,
+)
 
 # -----------------------------------------------------------------------------
 # Configuration & Constants
@@ -52,6 +63,8 @@ WS_PING_RATE_LIMIT = 5                   # Max WebSocket PING frames/sec per cli
 PHONE_KEY = os.environ.get("PHONE_KEY", "").strip()
 CLI_KEY = os.environ.get("CLI_KEY", "").strip()
 PAIRING_REGISTRY_PATH = os.path.expanduser(os.environ.get("PAIRING_REGISTRY_PATH", ".pairing_keys.json"))
+FAMILY_STORE_PATH = os.path.expanduser(os.environ.get("FAMILY_STORE_PATH", ".family_users.json"))
+MAX_FAMILY_SOCKETS = 16
 SERVER_START_TIME = time.time()
 
 
@@ -252,12 +265,13 @@ class PendingRequest:
 
 
 class PrivateRelay:
-    """Manages phone and CLI connections, routing requests and heartbeats."""
+    """Manages phone, CLI, and scoped family connections, routing requests and heartbeats."""
     def __init__(self, shield: ProbeShield):
         self.shield = shield
         self.phone_ws: Optional[web.WebSocketResponse] = None
         self.last_phone_activity: float = 0.0
         self.active_cli_sockets: Set[web.WebSocketResponse] = set()
+        self.active_family_sockets: Set[web.WebSocketResponse] = set()
         self.pending_requests: Dict[str, PendingRequest] = {}
         self.heartbeat_task: Optional[asyncio.Task] = None
         self.cleanup_task: Optional[asyncio.Task] = None
@@ -289,6 +303,14 @@ class PrivateRelay:
         # Note: Do NOT discard pending requests immediately so responses can still be
         # delivered if the CLI reconnects mid-poll. Cleanup loop expires them after 60s.
         logger.info("CLI client disconnected")
+
+    def register_family_precheck(self) -> bool:
+        """Caps concurrent scoped family viewer sockets independently from owner CLI sockets."""
+        return len([w for w in self.active_family_sockets if not w.closed]) < MAX_FAMILY_SOCKETS
+
+    def unregister_family(self, ws: web.WebSocketResponse) -> None:
+        self.active_family_sockets.discard(ws)
+        logger.info("Family client disconnected")
 
     def register_request(
         self,
@@ -432,7 +454,8 @@ async def single_owner_middleware(request: web.Request, handler) -> web.StreamRe
     if not response.prepared:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        if "Content-Security-Policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
@@ -820,21 +843,122 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+async def _forward_http_rpc(
+    relay: PrivateRelay,
+    full_endpoint: str,
+    payload: Dict[str, Any],
+    rpc_token: str,
+) -> Tuple[int, Dict[str, Any]]:
+    """Shared HTTP-over-WS RPC forwarding helper for CLI and scoped family routes."""
+    if relay.phone_ws is None or relay.phone_ws.closed:
+        return 503, {
+            "success": False,
+            "error": "Phone offline or disconnected from relay"
+        }
+
+    # Scrub spoofable internal keys from untrusted payloads
+    clean_payload = {
+        k: v for k, v in payload.items()
+        if k not in ("_socketClientIp", "_isMasterTokenAuth", "type", "endpoint", "token")
+    }
+
+    rpc_id = f"req_{uuid.uuid4().hex[:12]}"
+    client_req_id = clean_payload.get("requestId") or clean_payload.get("reqId")
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+
+    if client_req_id:
+        registered = relay.register_request(rpc_id, fut, alt_id=str(client_req_id))
+    else:
+        registered = relay.register_request(rpc_id, fut, alt_id=None)
+
+    if not registered:
+        return 429, {"success": False, "error": "Server busy"}
+
+    rpc_msg: Dict[str, Any] = {
+        **clean_payload,
+        "type": "HTTP_RPC",
+        "endpoint": full_endpoint,
+        "token": rpc_token,
+    }
+
+    is_login_init = full_endpoint in ("/api/auth/login", "/api/security/pair/request", "/api/pair/request")
+    if client_req_id:
+        rpc_msg["requestId"] = str(client_req_id)
+        rpc_msg["reqId"] = rpc_id
+    elif is_login_init:
+        rpc_msg["reqId"] = rpc_id
+    else:
+        rpc_msg["requestId"] = rpc_id
+        rpc_msg["reqId"] = rpc_id
+
+    long_timeout_patterns = ("/shell", "/screen", "/fs/", "/apk/", "/uninstall", "/snap")
+    timeout_sec = REQUEST_TIMEOUT_LONG if any(k in full_endpoint for k in long_timeout_patterns) else REQUEST_TIMEOUT_HTTP
+
+    try:
+        await relay.phone_ws.send_str(json.dumps(rpc_msg))
+        relay.last_phone_activity = time.time()
+    except Exception:
+        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
+        return 503, {
+            "success": False,
+            "error": "Phone offline or disconnected from relay"
+        }
+
+    try:
+        result = await asyncio.wait_for(fut, timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
+        return 504, {
+            "success": False,
+            "error": "Gateway Timeout: Phone offline or unresponsive"
+        }
+
+    err = str(result.get("error", ""))
+    rtype = str(result.get("type", ""))
+    action = str(result.get("action", ""))
+    if err == "UNAUTHORIZED_DEVICE" or rtype == "AUTH_REQUIRED" or action == "AUTHENTICATION_REQUIRED":
+        return 401, result
+    return 200, result
+
+
+def _extract_bearer_or_query_token(request: web.Request) -> str:
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    if "X-API-Key" in request.headers:
+        return request.headers["X-API-Key"].strip()
+    if "token" in request.query:
+        return request.query["token"].strip()
+    return ""
+
+
+async def _parse_request_payload(request: web.Request) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    if request.method in ("POST", "PATCH", "PUT"):
+        try:
+            if request.can_read_body:
+                body = await request.json()
+                if isinstance(body, dict):
+                    payload = body
+        except Exception:
+            payload = {}
+        for k, v in request.query.items():
+            if k != "token" and k not in payload:
+                payload[k] = v
+    else:
+        payload = dict(request.query)
+        payload.pop("token", None)
+    return payload
+
+
 async def handle_cli_http(request: web.Request) -> web.Response:
     """
     HTTP REST-to-WebSocket Bridge: /c/{CLI_KEY}/api/*
     Extracts headers, query parameters, and body, wraps in HTTP_RPC, and forwards to phone.
     """
-    key = request.match_info.get("key", "").strip()
-    if not key:
-        auth_hdr = request.headers.get("Authorization", "").strip()
-        if auth_hdr.lower().startswith("bearer "):
-            key = auth_hdr[7:].strip()
-        elif "X-API-Key" in request.headers:
-            key = request.headers["X-API-Key"].strip()
-        elif "token" in request.query:
-            key = request.query["token"].strip()
-
+    key = request.match_info.get("key", "").strip() or _extract_bearer_or_query_token(request)
     shield: ProbeShield = request.app["shield"]
     ip = get_client_ip(request)
 
@@ -868,111 +992,486 @@ async def handle_cli_http(request: web.Request) -> web.Response:
     if ".." in full_endpoint:
         return web.json_response({"success": False, "error": "Invalid request: directory traversal not allowed"}, status=400)
 
-    # Extract Auth Token from CLI request
-    extracted_token = ""
-    auth_header = request.headers.get("Authorization", "").strip()
-    if auth_header.lower().startswith("bearer "):
-        extracted_token = auth_header[7:].strip()
-    elif "X-API-Key" in request.headers:
-        extracted_token = request.headers["X-API-Key"].strip()
-    elif "token" in request.query:
-        extracted_token = request.query["token"].strip()
-
-    # Extract Payload and merge query parameters + JSON body
-    payload: Dict[str, Any] = {}
-    if request.method == "POST":
-        try:
-            if request.can_read_body:
-                body = await request.json()
-                if isinstance(body, dict):
-                    payload = body
-        except Exception:
-            payload = {}
-        for k, v in request.query.items():
-            if k != "token" and k not in payload:
-                payload[k] = v
-    else:
-        payload = dict(request.query)
-        payload.pop("token", None)
-
+    extracted_token = _extract_bearer_or_query_token(request)
+    payload = await _parse_request_payload(request)
     relay: PrivateRelay = request.app["relay"]
 
-    # Check if phone is connected
-    if relay.phone_ws is None or relay.phone_ws.closed:
-        return web.json_response({
-            "success": False,
-            "error": "Phone offline or disconnected from relay"
-        }, status=503)
+    status_code, result = await _forward_http_rpc(relay, full_endpoint, payload, extracted_token)
 
-    rpc_id = f"req_{uuid.uuid4().hex[:12]}"
-    client_req_id = payload.get("requestId") or payload.get("reqId")
-
-    loop = asyncio.get_running_loop()
-    fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-
-    if client_req_id:
-        registered = relay.register_request(rpc_id, fut, alt_id=str(client_req_id))
-    else:
-        registered = relay.register_request(rpc_id, fut, alt_id=None)
-
-    if not registered:
-        return web.json_response({"success": False, "error": "Server busy"}, status=429)
-
-    rpc_msg: Dict[str, Any] = {
-        **payload,
-        "type": "HTTP_RPC",
-        "endpoint": full_endpoint,
-        "token": extracted_token
-    }
-
-    # For pair/login endpoints without a client requestId, do NOT inject requestId into rpc_msg.
-    # This ensures the phone app's generated pair requestId is not overwritten in AppContainer.kt.
     is_login_init = full_endpoint in ("/api/auth/login", "/api/security/pair/request", "/api/pair/request")
-    if client_req_id:
-        rpc_msg["requestId"] = str(client_req_id)
-        rpc_msg["reqId"] = rpc_id
-    elif is_login_init:
-        rpc_msg["reqId"] = rpc_id
-    else:
-        rpc_msg["requestId"] = rpc_id
-        rpc_msg["reqId"] = rpc_id
-
-    # Compute timeout (60s for heavy operations, 30s standard)
-    long_timeout_patterns = ("/shell", "/screen", "/fs/", "/apk/", "/uninstall", "/snap")
-    if any(k in full_endpoint for k in long_timeout_patterns):
-        timeout_sec = REQUEST_TIMEOUT_LONG
-    else:
-        timeout_sec = REQUEST_TIMEOUT_HTTP
-
-    try:
-        await relay.phone_ws.send_str(json.dumps(rpc_msg))
-        relay.last_phone_activity = time.time()
-    except Exception:
-        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
-        return web.json_response({
-            "success": False,
-            "error": "Phone offline or disconnected from relay"
-        }, status=503)
-
-    try:
-        result = await asyncio.wait_for(fut, timeout=timeout_sec)
-    except asyncio.TimeoutError:
-        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
-        return web.json_response({
-            "success": False,
-            "error": "Gateway Timeout: Phone offline or unresponsive"
-        }, status=504)
-
-    err = str(result.get("error", ""))
-    rtype = str(result.get("type", ""))
-    action = str(result.get("action", ""))
-
-    if err == "UNAUTHORIZED_DEVICE" or rtype == "AUTH_REQUIRED" or action == "AUTHENTICATION_REQUIRED":
-        status_code = 401
-    else:
-        status_code = 200
+    if status_code == 200 and extracted_token and not is_login_init and result.get("success") is not False:
+        family_mgr: FamilyUserManager = request.app["family"]
+        family_mgr.maybe_auto_sync_device_token(extracted_token)
 
     return web.json_response(result, status=status_code)
+
+
+# -----------------------------------------------------------------------------
+# Owner Admin Family Management (/c/{CLI_KEY}/family...)
+# -----------------------------------------------------------------------------
+def _verify_admin_key(request: web.Request) -> Optional[web.Response]:
+    key = request.match_info.get("key", "").strip() or _extract_bearer_or_query_token(request)
+    shield: ProbeShield = request.app["shield"]
+    ip = get_client_ip(request)
+    if not check_cli_key(key):
+        shield.record_failure(ip)
+        return web.Response(status=401, text="Unauthorized: Invalid CLI Key")
+    return None
+
+
+def _base_origin(request: web.Request) -> str:
+    proto = request.headers.get("X-Forwarded-Proto", request.scheme or "https").split(",")[0].strip()
+    host = request.headers.get("X-Forwarded-Host", request.host or "").split(",")[0].strip()
+    return f"{proto}://{host}" if host else ""
+
+
+async def handle_family_admin_page(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    if request.query.get("format") == "json":
+        family_mgr: FamilyUserManager = request.app["family"]
+        base = _base_origin(request)
+        return web.json_response({
+            "success": True,
+            "deviceToken": family_mgr.device_token_status(),
+            "users": [family_mgr.serialize_user_for_admin(u, base) for u in family_mgr.users.values()],
+        })
+    return web.Response(
+        text=render_admin_family_html(),
+        content_type="text/html",
+        headers={"Content-Security-Policy": DASHBOARD_CSP},
+    )
+
+
+async def handle_family_scopes(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    return web.json_response({
+        "success": True,
+        "scopes": SCOPE_DEFINITIONS,
+        "presets": ROLE_PRESETS,
+    })
+
+
+async def handle_family_users_list(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    family_mgr: FamilyUserManager = request.app["family"]
+    base = _base_origin(request)
+    return web.json_response({
+        "success": True,
+        "deviceToken": family_mgr.device_token_status(),
+        "users": [family_mgr.serialize_user_for_admin(u, base) for u in family_mgr.users.values()],
+    })
+
+
+async def handle_family_user_create(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    body = await _parse_request_payload(request)
+    family_mgr: FamilyUserManager = request.app["family"]
+    rec, err_msg = family_mgr.create_user(body)
+    if err_msg or rec is None:
+        return web.json_response({"success": False, "error": err_msg or "Failed to create user"}, status=400)
+
+    # Optionally save delegated device token supplied in same Admin call (ignoring relay keys)
+    auth_tok = str(body.get("deviceToken") or _extract_bearer_or_query_token(request) or "").strip()
+    if auth_tok and not check_cli_key(auth_tok) and not check_phone_key(auth_tok) and not family_mgr.device_token:
+        family_mgr.set_device_token(auth_tok, source="admin")
+
+    return web.json_response({
+        "success": True,
+        "user": family_mgr.serialize_user_for_admin(rec, _base_origin(request)),
+    }, status=201)
+
+
+async def handle_family_user_update(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    uid = request.match_info.get("uid", "").strip()
+    body = await _parse_request_payload(request)
+    family_mgr: FamilyUserManager = request.app["family"]
+    rec, err_msg = family_mgr.update_user(uid, body)
+    if err_msg or rec is None:
+        status = 404 if err_msg == "Family user not found." else 400
+        return web.json_response({"success": False, "error": err_msg}, status=status)
+    return web.json_response({
+        "success": True,
+        "user": family_mgr.serialize_user_for_admin(rec, _base_origin(request)),
+    })
+
+
+async def handle_family_user_rotate(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    uid = request.match_info.get("uid", "").strip()
+    family_mgr: FamilyUserManager = request.app["family"]
+    rec, err_msg = family_mgr.rotate_user_key(uid)
+    if err_msg or rec is None:
+        return web.json_response({"success": False, "error": err_msg}, status=404)
+    return web.json_response({
+        "success": True,
+        "user": family_mgr.serialize_user_for_admin(rec, _base_origin(request)),
+    })
+
+
+async def handle_family_user_delete(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    uid = request.match_info.get("uid", "").strip()
+    family_mgr: FamilyUserManager = request.app["family"]
+    if not family_mgr.delete_user(uid):
+        return web.json_response({"success": False, "error": "Family user not found."}, status=404)
+    return web.json_response({"success": True, "deleted": uid})
+
+
+async def handle_family_device_token(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    family_mgr: FamilyUserManager = request.app["family"]
+    if request.method == "GET":
+        return web.json_response({"success": True, "deviceToken": family_mgr.device_token_status()})
+
+    body = await _parse_request_payload(request)
+    tok = str(body.get("deviceToken") if "deviceToken" in body else body.get("token", "")).strip()
+    if not tok:
+        family_mgr.set_device_token("", source="")
+        return web.json_response({"success": True, "verified": False, "deviceToken": family_mgr.device_token_status()})
+
+    verify = bool(body.get("verify", False))
+    verified = False
+    if verify:
+        relay: PrivateRelay = request.app["relay"]
+        if relay.phone_ws is not None and not relay.phone_ws.closed:
+            st, res = await _forward_http_rpc(relay, "/api/security/status", {}, tok)
+            if st == 401 or res.get("error") == "UNAUTHORIZED_DEVICE":
+                return web.json_response({
+                    "success": False,
+                    "verified": False,
+                    "error": "Device rejected token (UNAUTHORIZED_DEVICE).",
+                }, status=401)
+            verified = (st == 200 and bool(res.get("success", True)))
+
+    family_mgr.set_device_token(tok, source="admin")
+    return web.json_response({
+        "success": True,
+        "verified": verified,
+        "deviceToken": family_mgr.device_token_status(),
+    })
+
+
+async def handle_family_export_env(request: web.Request) -> web.Response:
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    family_mgr: FamilyUserManager = request.app["family"]
+    return web.json_response({
+        "success": True,
+        "FAMILY_USERS_JSON": family_mgr.export_env_json(),
+    })
+
+
+# -----------------------------------------------------------------------------
+# Scoped Family User Portal, HTTP API & WebSocket (/u/{USER_KEY}... & /f/{USER_KEY}...)
+# -----------------------------------------------------------------------------
+def _auth_family_request(request: web.Request) -> Tuple[Optional[Dict[str, Any]], Optional[web.Response]]:
+    key = request.match_info.get("key", "").strip() or _extract_bearer_or_query_token(request)
+    shield: ProbeShield = request.app["shield"]
+    family_mgr: FamilyUserManager = request.app["family"]
+    ip = get_client_ip(request)
+
+    user, reason = family_mgr.authenticate_key(key)
+    if reason == "disabled":
+        return None, web.json_response({"success": False, "error": "Access disabled by device owner"}, status=403)
+    if reason == "expired":
+        return None, web.json_response({"success": False, "error": "Access link has expired"}, status=403)
+    if reason == "invalid" or user is None:
+        shield.record_failure(ip)
+        return None, web.json_response({"success": False, "error": "Unauthorized: Invalid Family Key"}, status=401)
+    return user, None
+
+
+async def handle_root_browser_portal(request: web.Request) -> web.Response:
+    accept = request.headers.get("Accept", "").lower()
+    if "text/html" in accept:
+        return web.Response(
+            text=render_member_login_html(),
+            content_type="text/html",
+            headers={"Content-Security-Policy": DASHBOARD_CSP},
+        )
+    return web.Response(status=404, text="404: Not Found")
+
+
+async def handle_member_login_page(request: web.Request) -> web.Response:
+    return web.Response(
+        text=render_member_login_html(),
+        content_type="text/html",
+        headers={"Content-Security-Policy": DASHBOARD_CSP},
+    )
+
+
+async def handle_member_login_auth(request: web.Request) -> web.Response:
+    shield: ProbeShield = request.app["shield"]
+    family_mgr: FamilyUserManager = request.app["family"]
+    ip = get_client_ip(request)
+    body = await _parse_request_payload(request)
+
+    raw_key = str(body.get("key") or body.get("userKey") or "").strip()
+    if raw_key:
+        user, reason = family_mgr.authenticate_key(raw_key)
+    else:
+        name = str(body.get("name") or "").strip()
+        passcode = str(body.get("passcode") or "").strip()
+        user, reason = family_mgr.authenticate_member_credentials(name, passcode)
+
+    if reason == "disabled":
+        return web.json_response({"success": False, "error": "Access disabled by device owner"}, status=403)
+    if reason == "expired":
+        return web.json_response({"success": False, "error": "Access link has expired"}, status=403)
+    if reason != "ok" or user is None:
+        shield.record_failure(ip)
+        return web.json_response({"success": False, "error": "Invalid credentials"}, status=401)
+
+    return web.json_response({
+        "success": True,
+        "name": user["name"],
+        "redirect": f"/u/{user['key']}",
+    })
+
+
+async def handle_family_portal_page(request: web.Request) -> web.StreamResponse:
+    if request.headers.get("Upgrade", "").lower() == "websocket":
+        return await handle_family_ws(request)
+    user, err = _auth_family_request(request)
+    if err is not None or user is None:
+        return err  # type: ignore[return-value]
+    if request.query.get("format") == "json":
+        relay: PrivateRelay = request.app["relay"]
+        family_mgr: FamilyUserManager = request.app["family"]
+        phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
+        return web.json_response(family_mgr.serialize_user_for_member(user, phone_online))
+    return web.Response(
+        text=render_family_portal_html(),
+        content_type="text/html",
+        headers={"Content-Security-Policy": DASHBOARD_CSP},
+    )
+
+
+async def handle_family_me(request: web.Request) -> web.Response:
+    user, err = _auth_family_request(request)
+    if err is not None or user is None:
+        return err  # type: ignore[return-value]
+    relay: PrivateRelay = request.app["relay"]
+    family_mgr: FamilyUserManager = request.app["family"]
+    phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
+    info = family_mgr.serialize_user_for_member(user, phone_online)
+    info["role"] = "family"
+    info["ok"] = True
+    return web.json_response(info)
+
+
+async def handle_family_http(request: web.Request) -> web.Response:
+    user, err = _auth_family_request(request)
+    if err is not None or user is None:
+        return err  # type: ignore[return-value]
+
+    # Traversal guard matches /c/{CLI_KEY}/api/ (inspect raw_path too)
+    low_path = f"{request.raw_path} {request.path}".lower()
+    if any(bad in low_path for bad in ("//", "/../", "\\", "%2e", "%5c")) or request.path.endswith("/.."):
+        return web.json_response({"success": False, "error": "Invalid request: directory traversal not allowed"}, status=400)
+
+    raw_endpoint = request.match_info.get("endpoint", "")
+    full_endpoint = normalize_api_endpoint(f"/api/{raw_endpoint}" if raw_endpoint else "/api")
+    if not full_endpoint:
+        return web.json_response({"success": False, "error": "Invalid request: directory traversal not allowed"}, status=400)
+
+    payload = await _parse_request_payload(request)
+    if "endpoint" in payload and normalize_api_endpoint(str(payload.get("endpoint", ""))) != full_endpoint:
+        return web.json_response({"success": False, "error": "Forbidden: mismatched payload endpoint override"}, status=403)
+
+    family_mgr: FamilyUserManager = request.app["family"]
+    allowed, reason = family_mgr.authorize_request(user, full_endpoint, method=request.method, payload=payload)
+    if not allowed:
+        return web.json_response({"success": False, "error": reason}, status=403)
+
+    family_mgr.mark_user_activity(user["id"])
+    caller_tok = _extract_bearer_or_query_token(request)
+    rpc_token = family_mgr.resolve_phone_token(caller_tok)
+
+    relay: PrivateRelay = request.app["relay"]
+    status_code, result = await _forward_http_rpc(relay, full_endpoint, payload, rpc_token)
+    return web.json_response(result, status=status_code)
+
+
+async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
+    user, err = _auth_family_request(request)
+    if err is not None or user is None:
+        return err  # type: ignore[return-value]
+
+    relay: PrivateRelay = request.app["relay"]
+    if not relay.register_family_precheck():
+        return web.Response(status=429, text="Too Many Requests: Family socket limit reached")
+
+    ws = web.WebSocketResponse(
+        max_msg_size=MAX_PAYLOAD_SIZE,
+        heartbeat=HEARTBEAT_INTERVAL,
+        autoping=True,
+    )
+    await ws.prepare(request)
+    relay.active_family_sockets.add(ws)
+    logger.info("Family client connected")
+
+    msg_limiter = SlidingRateLimiter(limit=WS_MSG_RATE_LIMIT, window=1.0)
+    ping_limiter = SlidingRateLimiter(limit=WS_PING_RATE_LIMIT, window=1.0)
+    has_received_first = False
+    family_mgr: FamilyUserManager = request.app["family"]
+    user_key = user["key"]
+
+    try:
+        while True:
+            if not has_received_first:
+                try:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=HANDSHAKE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    await ws.close(code=1008, message=b"Handshake timeout")
+                    break
+                has_received_first = True
+            else:
+                try:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=IDLE_CLI_TIMEOUT)
+                except asyncio.TimeoutError:
+                    await ws.close(code=1000, message=b"Idle timeout")
+                    break
+
+            now = time.time()
+            if not msg_limiter.allow(now):
+                await ws.close(code=1008, message=b"Policy Violation: Message rate limit exceeded")
+                break
+
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                    if not isinstance(data, dict):
+                        continue
+                except Exception:
+                    continue
+
+                # Re-verify user hasn't been disabled, rotated, or expired mid-session
+                cur_user, status_reason = family_mgr.authenticate_key(user_key)
+                if cur_user is None or status_reason != "ok":
+                    await ws.close(code=1008, message=b"Access revoked or expired")
+                    break
+
+                msg_type = str(data.get("type", "")).upper()
+                if msg_type in ("PING", "HEARTBEAT"):
+                    if not ping_limiter.allow(now):
+                        await ws.close(code=1008, message=b"Policy Violation: Ping flood")
+                        break
+                    now_ms = int(now * 1000)
+                    ping_id = data.get("pingId") or data.get("id") or "hb"
+                    await ws.send_str(json.dumps({
+                        "type": "PONG",
+                        "timestamp": now_ms,
+                        "sessionId": sanitize_log_string(data.get("sessionId", "")),
+                        "pingId": sanitize_log_string(ping_id),
+                        "requestTimestamp": data.get("timestamp", now_ms),
+                    }))
+                    continue
+
+                req_id = data.get("requestId") or data.get("reqId") or f"req_{uuid.uuid4().hex[:12]}"
+                if msg_type != "HTTP_RPC":
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": f"403 Forbidden: Command type '{sanitize_log_string(msg_type)}' not permitted for family access",
+                    }))
+                    continue
+
+                ep = normalize_api_endpoint(str(data.get("endpoint", "")))
+                if not ep:
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": "400 Bad Request: Invalid endpoint",
+                    }))
+                    continue
+
+                allowed, deny_reason = family_mgr.authorize_request(cur_user, ep, method="GET", payload=data)
+                if not allowed:
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": deny_reason,
+                    }))
+                    continue
+
+                if relay.phone_ws is None or relay.phone_ws.closed:
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": "Phone offline or disconnected from relay",
+                    }))
+                    continue
+
+                family_mgr.mark_user_activity(cur_user["id"])
+                clean_pkt = {
+                    k: v for k, v in data.items()
+                    if k not in ("_socketClientIp", "_isMasterTokenAuth")
+                }
+                clean_pkt["type"] = "HTTP_RPC"
+                clean_pkt["endpoint"] = ep
+                clean_pkt["requestId"] = req_id
+                clean_pkt["reqId"] = req_id
+                clean_pkt["token"] = family_mgr.resolve_phone_token(str(data.get("token", "")))
+
+                alt_id = data.get("reqId") if data.get("requestId") else None
+                if not relay.register_request(req_id, ws, alt_id=alt_id):
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": "Server busy",
+                    }))
+                    continue
+
+                try:
+                    await relay.phone_ws.send_str(json.dumps(clean_pkt))
+                    relay.last_phone_activity = now
+                except Exception:
+                    relay.pop_pending(req_id, alt_id)
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": req_id,
+                        "reqId": req_id,
+                        "success": False,
+                        "error": "Phone offline or disconnected from relay",
+                    }))
+
+            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                break
+    except Exception:
+        pass
+    finally:
+        relay.unregister_family(ws)
+
+    return ws
 
 
 # -----------------------------------------------------------------------------
@@ -997,6 +1496,10 @@ async def on_cleanup(app: web.Application) -> None:
 def create_app() -> web.Application:
     shield = ProbeShield()
     relay = PrivateRelay(shield)
+    family_mgr = FamilyUserManager(
+        store_path=FAMILY_STORE_PATH,
+        reserved_key_checker=lambda k: check_phone_key(k) or check_cli_key(k),
+    )
 
     app = web.Application(
         client_max_size=MAX_PAYLOAD_SIZE,
@@ -1004,6 +1507,7 @@ def create_app() -> web.Application:
     )
     app["shield"] = shield
     app["relay"] = relay
+    app["family"] = family_mgr
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
 
@@ -1026,7 +1530,23 @@ def create_app() -> web.Application:
     app.router.add_get(r"/c/{key}/api/health", handle_cli_health)
     app.router.add_get(r"/c/{key}/api/health/", handle_cli_health)
 
-    # 3. Authenticated Phone Health (/p/{PHONE_KEY}/health)
+    # 3. Owner Admin Family Access Control UI & Management APIs (/c/{CLI_KEY}/family...)
+    app.router.add_get(r"/c/{key}/family", handle_family_admin_page)
+    app.router.add_get(r"/c/{key}/family/", handle_family_admin_page)
+    app.router.add_get(r"/c/{key}/admin", handle_family_admin_page)
+    app.router.add_get(r"/c/{key}/family/scopes", handle_family_scopes)
+    app.router.add_get(r"/c/{key}/family/users", handle_family_users_list)
+    app.router.add_post(r"/c/{key}/family/users", handle_family_user_create)
+    app.router.add_patch(r"/c/{key}/family/users/{uid}", handle_family_user_update)
+    app.router.add_post(r"/c/{key}/family/users/{uid}/update", handle_family_user_update)
+    app.router.add_post(r"/c/{key}/family/users/{uid}/rotate", handle_family_user_rotate)
+    app.router.add_delete(r"/c/{key}/family/users/{uid}", handle_family_user_delete)
+    app.router.add_post(r"/c/{key}/family/users/{uid}/delete", handle_family_user_delete)
+    app.router.add_get(r"/c/{key}/family/device-token", handle_family_device_token)
+    app.router.add_post(r"/c/{key}/family/device-token", handle_family_device_token)
+    app.router.add_get(r"/c/{key}/family/export-env", handle_family_export_env)
+
+    # 4. Authenticated Phone Health (/p/{PHONE_KEY}/health)
     app.router.add_get(r"/p/{key}/health", handle_phone_health)
     app.router.add_get(r"/p/{key}/health/", handle_phone_health)
     app.router.add_get(r"/p/{key}/ping", handle_phone_health)
@@ -1034,13 +1554,13 @@ def create_app() -> web.Application:
     app.router.add_get(r"/p/{key}/status", handle_phone_health)
     app.router.add_get(r"/p/{key}/status/", handle_phone_health)
 
-    # 4. Phone-Only WebSocket (/p/{PHONE_KEY}/ws)
+    # 5. Phone-Only WebSocket (/p/{PHONE_KEY}/ws)
     app.router.add_get(r"/p/{key}/ws", handle_phone_ws)
     app.router.add_get(r"/p/{key}/ws/", handle_phone_ws)
     app.router.add_get(r"/p/{key}", handle_phone_ws)
     app.router.add_get(r"/p/{key}/", handle_phone_ws)
 
-    # 5. CLI-Only WebSocket (/c/{CLI_KEY}/ws, /ws)
+    # 6. CLI-Only WebSocket (/c/{CLI_KEY}/ws, /ws)
     app.router.add_get(r"/c/{key}/ws", handle_cli_ws)
     app.router.add_get(r"/c/{key}/ws/", handle_cli_ws)
     app.router.add_get(r"/c/{key}", handle_cli_ws)
@@ -1048,14 +1568,36 @@ def create_app() -> web.Application:
     app.router.add_get(r"/ws", handle_cli_ws)
     app.router.add_get(r"/ws/", handle_cli_ws)
 
-    # 6. Optional CLI script download
+    # 7. Optional CLI script download
     app.router.add_get(r"/c/{key}/send_cmd.py", handle_cli_http)
 
-    # 7. CLI-Only HTTP REST-to-WS Bridge (/c/{CLI_KEY}/api/{endpoint:.*})
+    # 8. CLI-Only HTTP REST-to-WS Bridge (/c/{CLI_KEY}/api/{endpoint:.*})
     app.router.add_get(r"/c/{key}/api/{endpoint:.*}", handle_cli_http)
     app.router.add_post(r"/c/{key}/api/{endpoint:.*}", handle_cli_http)
     app.router.add_get(r"/c/{key}/api", handle_cli_http)
     app.router.add_post(r"/c/{key}/api", handle_cli_http)
+
+    # 9. Browser Root + Member Sign-In UI & Scoped Family User Routes (/, /members, /u/{USER_KEY}, /f/{USER_KEY})
+    app.router.add_get("/", handle_root_browser_portal)
+    for login_path in ("/members", "/members/", "/member", "/member/", "/portal", "/portal/"):
+        app.router.add_get(login_path, handle_member_login_page)
+    app.router.add_post("/members/auth", handle_member_login_auth)
+    app.router.add_post("/portal/auth", handle_member_login_auth)
+
+    for prefix in ("u", "f"):
+        app.router.add_get(rf"/{prefix}/{{key}}", handle_family_portal_page)
+        app.router.add_get(rf"/{prefix}/{{key}}/", handle_family_portal_page)
+        app.router.add_get(rf"/{prefix}/{{key}}/me", handle_family_me)
+        app.router.add_get(rf"/{prefix}/{{key}}/profile", handle_family_me)
+        app.router.add_get(rf"/{prefix}/{{key}}/status", handle_family_me)
+        app.router.add_get(rf"/{prefix}/{{key}}/health", handle_family_me)
+        app.router.add_get(rf"/{prefix}/{{key}}/ping", handle_family_me)
+        app.router.add_get(rf"/{prefix}/{{key}}/ws", handle_family_ws)
+        app.router.add_get(rf"/{prefix}/{{key}}/ws/", handle_family_ws)
+        app.router.add_get(rf"/{prefix}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
+        app.router.add_post(rf"/{prefix}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
+        app.router.add_get(rf"/{prefix}/{{key}}/api", handle_family_http)
+        app.router.add_post(rf"/{prefix}/{{key}}/api", handle_family_http)
 
     return app
 

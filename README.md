@@ -86,3 +86,14 @@ python send_cmd.py inspect
 * **Queue Capacity & High Throughput**:
   * Maximum 64 concurrent requests in memory (prevents memory exhaustion).
   * 16 MB maximum message and body limits for screenshots and file transfers.
+
+---
+
+## 👨‍👩‍👧 Family Users & Scoped Access Portal
+
+Create restricted share links for family members (for example, **Network Traffic — View Only**) without sharing your `CLI_KEY`, `PHONE_KEY`, or full phone control:
+
+* **Admin Manager UI**: Open `https://<your-render-app>.onrender.com/c/<CLI_KEY>/family` in your browser (or use REST endpoints `/c/<CLI_KEY>/family/users`).
+* **Family Viewer Portal**: Share the generated `https://<your-render-app>.onrender.com/u/<USER_KEY>` URL (browsers open the tailored scoped dashboard; `send_cmd.py set-url` also works against `/u/<USER_KEY>`).
+* **Strict View-Only Enforcement**: `network_traffic_view` permits viewing bandwidth, per-app traffic, browsing destinations, analytics, rules, and moderation logs, while rejecting mutating endpoints (`/api/network/moderation/block`, `/api/network/app/block`, `/api/shell/*`, etc.) and unsupported methods/actions with `403 Forbidden`.
+* **Optional Persistent Env Vars (Render Free Tier)**: Set `FAMILY_USERS_JSON` (exported from Admin UI `/c/<CLI_KEY>/family/export-env`) and optional `DEVICE_TOKEN` in Render Environment if you want family users to survive container restarts/redeploys.
