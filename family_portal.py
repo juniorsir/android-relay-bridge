@@ -998,6 +998,11 @@ def render_admin_family_html() -> str:
   <div class="grid">
     <section class="card">
       <h2>1. Create Family User</h2>
+      <div class="row" style="margin-bottom:10px">
+        <button id="quickNetBtn" type="button" class="sm">Quick: Network Viewer (Auto PIN)</button>
+        <button id="quickLocBtn" type="button" class="sec sm">Quick: Location Viewer</button>
+        <button id="quickSafeBtn" type="button" class="sec sm">Quick: Family Safety</button>
+      </div>
       <label for="uName">Display Name</label>
       <input id="uName" type="text" placeholder="e.g. Mom, Brother, Network Guest" maxlength="64">
 
@@ -1074,6 +1079,33 @@ def render_admin_family_html() -> str:
   </section>
 </div>
 <div id="toast" class="toast"></div>
+<div id="editBg" style="position:fixed;inset:0;background:rgba(2,6,15,.76);display:none;align-items:center;justify-content:center;padding:16px;z-index:60">
+  <div class="card" style="width:100%;max-width:520px;margin:0">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h2 style="margin:0">Edit Member Access</h2>
+      <button id="editCloseBtn" type="button" class="sec sm">Close</button>
+    </div>
+    <input id="eId" type="hidden">
+    <label for="eName">Display Name</label>
+    <input id="eName" type="text" maxlength="64">
+    <label for="ePasscode">New Passcode (optional — leave blank to keep unchanged)</label>
+    <input id="ePasscode" type="text" placeholder="Enter new passcode or leave blank" maxlength="32">
+    <label>Scopes</label>
+    <div id="editScopes" class="scopes"></div>
+    <div class="row" style="margin-top:12px">
+      <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
+        <input id="eReadOnly" type="checkbox"> Enforce Read-Only Guard
+      </label>
+      <div style="flex:1">
+        <label for="eExpiry" style="margin-top:0">Reset Expiry (hours, 0 = Never)</label>
+        <input id="eExpiry" type="number" min="0" step="1" placeholder="Keep current">
+      </div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button id="saveEditBtn" type="button">Save Changes</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -1087,6 +1119,7 @@ def render_admin_family_html() -> str:
 
   let presets = {};
   let scopes = {};
+  let cachedUsers = [];
 
   function toast(msg) {
     const el = document.getElementById('toast');
@@ -1132,6 +1165,7 @@ def render_admin_family_html() -> str:
   }
 
   function renderUsers(users) {
+    cachedUsers = users || [];
     document.getElementById('userCount').textContent = users.length;
     const list = document.getElementById('usersList');
     if (!users.length) {
@@ -1160,6 +1194,7 @@ def render_admin_family_html() -> str:
             <div class="row">
               <a href="${esc(u.portalPath)}" target="_blank" rel="noopener"><button type="button" class="sm">Open UI</button></a>
               <button type="button" class="sec sm copy-btn" data-copy="${esc(portalFull)}">Copy Link</button>
+              <button type="button" class="sec sm edit-btn" data-id="${esc(u.id)}">Edit</button>
               <button type="button" class="sec sm toggle-btn" data-id="${esc(u.id)}" data-enabled="${u.enabled ? '1' : '0'}">${u.enabled ? 'Disable' : 'Enable'}</button>
               <button type="button" class="warn sm rotate-btn" data-id="${esc(u.id)}">Rotate Key</button>
               <button type="button" class="danger sm del-btn" data-id="${esc(u.id)}">Delete</button>
@@ -1282,6 +1317,52 @@ def render_admin_family_html() -> str:
     try { await navigator.clipboard.writeText(val); toast('Copied FAMILY_USERS_JSON'); } catch { toast('Copy failed'); }
   });
 
+  async function quickCreate(namePrefix, presetId) {
+    try {
+      const pin = String(Math.floor(100000 + Math.random() * 900000));
+      const res = await req(api('/users'), {
+        method: 'POST',
+        body: JSON.stringify({ name: namePrefix, preset: presetId, passcode: pin }),
+      });
+      const portalFull = window.location.origin + res.user.portalPath;
+      const note = `Member: ${res.user.name}\nPortal: ${portalFull}\nSign-In: ${window.location.origin}/members (Passcode: ${pin})`;
+      try { await navigator.clipboard.writeText(note); } catch {}
+      toast(`Created "${res.user.name}" (PIN: ${pin}) — Invite copied!`);
+      await refreshAll();
+    } catch (e) {
+      toast('Quick create failed: ' + e.message);
+    }
+  }
+
+  document.getElementById('quickNetBtn').addEventListener('click', () => quickCreate('Network Viewer', 'network_traffic_view'));
+  document.getElementById('quickLocBtn').addEventListener('click', () => quickCreate('Location Viewer', 'location_viewer'));
+  document.getElementById('quickSafeBtn').addEventListener('click', () => quickCreate('Family Safety', 'family_safety_viewer'));
+
+  document.getElementById('editCloseBtn').addEventListener('click', () => {
+    document.getElementById('editBg').style.display = 'none';
+  });
+
+  document.getElementById('saveEditBtn').addEventListener('click', async () => {
+    try {
+      const id = document.getElementById('eId').value;
+      const body = {
+        name: document.getElementById('eName').value.trim(),
+        scopes: [...document.querySelectorAll('.escope-cb:checked')].map((c) => c.value),
+        read_only: document.getElementById('eReadOnly').checked,
+      };
+      const pass = document.getElementById('ePasscode').value.trim();
+      if (pass) body.passcode = pass;
+      const exp = document.getElementById('eExpiry').value.trim();
+      if (exp !== '') body.expires_in_hours = Number(exp);
+      await req(api(`/users/${id}/update`), { method: 'POST', body: JSON.stringify(body) });
+      document.getElementById('editBg').style.display = 'none';
+      toast('Member access updated');
+      await refreshAll();
+    } catch (e) {
+      toast('Update failed: ' + e.message);
+    }
+  });
+
   document.getElementById('usersList').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button');
     if (!btn) return;
@@ -1290,6 +1371,24 @@ def render_admin_family_html() -> str:
       if (btn.classList.contains('copy-btn')) {
         await navigator.clipboard.writeText(btn.getAttribute('data-copy'));
         return toast('Viewer link copied!');
+      }
+      if (btn.classList.contains('edit-btn')) {
+        const u = cachedUsers.find((x) => x.id === id);
+        if (!u) return;
+        document.getElementById('eId').value = u.id;
+        document.getElementById('eName').value = u.name;
+        document.getElementById('ePasscode').value = '';
+        document.getElementById('eExpiry').value = '';
+        document.getElementById('eReadOnly').checked = !!u.readOnly;
+        const uset = new Set(u.scopes || []);
+        document.getElementById('editScopes').innerHTML = Object.values(scopes).map((s) => `
+          <label class="scope-item">
+            <input class="escope-cb" type="checkbox" value="${esc(s.id)}" ${uset.has(s.id) ? 'checked' : ''}>
+            <div><div class="scope-title">${esc(s.label)}</div></div>
+          </label>
+        `).join('');
+        document.getElementById('editBg').style.display = 'flex';
+        return;
       }
       if (btn.classList.contains('toggle-btn')) {
         const enabled = btn.getAttribute('data-enabled') !== '1';
@@ -1356,6 +1455,14 @@ def render_member_login_html() -> str:
   <h1>KaVach Web Portal</h1>
   <div class="sub">Members: sign in to view your permitted dashboard. Owners: manage family access.</div>
 
+  <div id="savedBox" style="display:none;margin-bottom:14px;padding:10px 12px;border-radius:10px;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.38)">
+    <div style="font-size:0.8rem;color:#bae6fd;margin-bottom:6px">Saved Member Session</div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="resumeBtn" type="button" style="flex:1;padding:8px 10px;border:0;border-radius:8px;background:var(--accent);color:#06121f;font-weight:700;cursor:pointer">Continue</button>
+      <button id="forgetBtn" type="button" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--card2);color:var(--muted);cursor:pointer">Forget</button>
+    </div>
+  </div>
+
   <div class="mode-tabs">
     <button id="tabCreds" type="button" class="mtab active">Name &amp; PIN</button>
     <button id="tabKey" type="button" class="mtab">Member Key</button>
@@ -1377,6 +1484,9 @@ def render_member_login_html() -> str:
       <label for="oCliKey">Owner CLI_KEY</label>
       <input id="oCliKey" type="password" placeholder="Your Render CLI_KEY">
     </div>
+    <label id="remWrap" style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;color:var(--text)">
+      <input id="rememberMe" type="checkbox" checked style="width:auto;accent-color:var(--accent)"> Remember this member on this browser
+    </label>
     <button id="subBtn" type="submit" class="primary">Open Dashboard</button>
   </form>
 
@@ -1394,6 +1504,21 @@ def render_member_login_html() -> str:
   const keyFields = document.getElementById('keyFields');
   const ownerFields = document.getElementById('ownerFields');
   const errBox = document.getElementById('errBox');
+  const remWrap = document.getElementById('remWrap');
+  const SAVE_KEY = 'kavach_member_saved';
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (saved && saved.redirect && saved.name) {
+      document.getElementById('resumeBtn').textContent = `Continue as ${saved.name} ->`;
+      document.getElementById('resumeBtn').onclick = () => window.location.assign(saved.redirect);
+      document.getElementById('forgetBtn').onclick = () => {
+        localStorage.removeItem(SAVE_KEY);
+        document.getElementById('savedBox').style.display = 'none';
+      };
+      document.getElementById('savedBox').style.display = 'block';
+    }
+  } catch {}
 
   function setMode(next) {
     mode = next;
@@ -1403,6 +1528,7 @@ def render_member_login_html() -> str:
     credsFields.style.display = mode === 'creds' ? 'block' : 'none';
     keyFields.style.display = mode === 'key' ? 'block' : 'none';
     ownerFields.style.display = mode === 'owner' ? 'block' : 'none';
+    remWrap.style.display = mode === 'owner' ? 'none' : 'flex';
     errBox.style.display = 'none';
   }
 
@@ -1439,6 +1565,9 @@ def render_member_login_html() -> str:
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success || !data.redirect) {
         throw new Error(data.error || `Sign-in failed (HTTP ${res.status})`);
+      }
+      if (document.getElementById('rememberMe').checked) {
+        try { localStorage.setItem(SAVE_KEY, JSON.stringify({ name: data.name || 'Member', redirect: data.redirect })); } catch {}
       }
       window.location.assign(data.redirect);
     } catch (e) {
@@ -1578,6 +1707,33 @@ def render_family_portal_html() -> str:
   </div>
 </div>
 <div id="toast" class="toast"></div>
+<div id="editBg" style="position:fixed;inset:0;background:rgba(2,6,15,.76);display:none;align-items:center;justify-content:center;padding:16px;z-index:60">
+  <div class="card" style="width:100%;max-width:520px;margin:0">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h2 style="margin:0">Edit Member Access</h2>
+      <button id="editCloseBtn" type="button" class="sec sm">Close</button>
+    </div>
+    <input id="eId" type="hidden">
+    <label for="eName">Display Name</label>
+    <input id="eName" type="text" maxlength="64">
+    <label for="ePasscode">New Passcode (optional — leave blank to keep unchanged)</label>
+    <input id="ePasscode" type="text" placeholder="Enter new passcode or leave blank" maxlength="32">
+    <label>Scopes</label>
+    <div id="editScopes" class="scopes"></div>
+    <div class="row" style="margin-top:12px">
+      <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
+        <input id="eReadOnly" type="checkbox"> Enforce Read-Only Guard
+      </label>
+      <div style="flex:1">
+        <label for="eExpiry" style="margin-top:0">Reset Expiry (hours, 0 = Never)</label>
+        <input id="eExpiry" type="number" min="0" step="1" placeholder="Keep current">
+      </div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button id="saveEditBtn" type="button">Save Changes</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -1597,7 +1753,7 @@ def render_family_portal_html() -> str:
   let profile = null;
   let activeTab = '';
   let timer = null;
-  let showZeroApps = true;
+  let appFilterMode = 'user';
   const speedHistory = [];
 
   function appIconHtml(appName, pkg, iconData) {
@@ -1665,6 +1821,39 @@ def render_family_portal_html() -> str:
     } else if (id.includes('github')) {
       bg = 'linear-gradient(135deg,#1e293b,#475569)';
       svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M9.5 16.5c-2 .5-2.5-1-3.5-1.2m6 3.2v-2.8a2.5 2.5 0 00-.7-1.9c2.2-.2 4.5-1.1 4.5-4.8 0-1-.4-1.9-1-2.6.1-.3.4-1.3-.1-2.6 0 0-.8-.3-2.7 1a9.2 9.2 0 00-4.8 0c-1.9-1.3-2.7-1-2.7-1-.5 1.3-.2 2.3-.1 2.6-.6.7-1 1.6-1 2.6 0 3.7 2.3 4.6 4.5 4.8a2.2 2.2 0 00-.6 1.7v3"/></svg>';
+    } else if (id.includes('snapchat')) {
+      bg = 'linear-gradient(135deg,#eab308,#facc15)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#111827" stroke-width="2"><path d="M12 4.5c2.8 0 4.5 2 4.5 5 0 1.4.4 2.8 1.5 3.6.7.5.2 1.4-.6 1.6-.9.2-1.4.8-1.4 1.6 0 .8-1.2 1.2-2.1 1-1-.2-1.3.7-1.9.7s-.9-.9-1.9-.7c-.9.2-2.1-.2-2.1-1 0-.8-.5-1.4-1.4-1.6-.8-.2-1.3-1.1-.6-1.6 1.1-.8 1.5-2.2 1.5-3.6 0-3 1.7-5 4.5-5z"/></svg>';
+    } else if (id.includes('reddit')) {
+      bg = 'linear-gradient(135deg,#ea580c,#f97316)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9"><circle cx="12" cy="13" r="6"/><circle cx="10" cy="12.5" r="1" fill="#fff"/><circle cx="14" cy="12.5" r="1" fill="#fff"/><path d="M9.8 15.2c1.2.9 3.2.9 4.4 0M12 7l1.5-3 3 .7"/></svg>';
+    } else if (id.includes('amazon')) {
+      bg = 'linear-gradient(135deg,#0f172a,#f59e0b)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1"><path d="M6 15.5c3.5 2.5 8.5 2.5 12 0M16 14l2.5 1.3-1.2 2.4"/></svg>';
+    } else if (id.includes('openai') || id.includes('chatgpt') || id.includes('gemini') || id.includes('bard') || id.includes('claude')) {
+      bg = 'linear-gradient(135deg,#0d9488,#38bdf8)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/></svg>';
+    } else if (id.includes('photos') || id.includes('gallery')) {
+      bg = 'linear-gradient(135deg,#0284c7,#a855f7)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.5" fill="#fff"/><path d="M4.5 17l5-5 4 4 3-3 3.5 4"/></svg>';
+    } else if (id.includes('camera')) {
+      bg = 'linear-gradient(135deg,#334155,#0ea5e9)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3.5" y="6.5" width="17" height="13" rx="2.5"/><circle cx="12" cy="13" r="3.2"/><path d="M8.5 6.5l1.2-2h4.6l1.2 2"/></svg>';
+    } else if (id.includes('dialer') || id.includes('telecom') || id.includes('phone')) {
+      bg = 'linear-gradient(135deg,#16a34a,#0ea5e9)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M6.5 4.5h3l1.5 4-2 1.5a11 11 0 005 5l1.5-2 4 1.5v3a2 2 0 01-2.2 2A15.5 15.5 0 014.5 6.7a2 2 0 012-2.2z"/></svg>';
+    } else if (id.includes('messaging') || id.includes('sms') || id.includes('orca')) {
+      bg = 'linear-gradient(135deg,#2563eb,#06b6d4)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M4 5.5h16v11H8.5L4 20V5.5z"/></svg>';
+    } else if (id.includes('music') || id.includes('audio') || id.includes('player')) {
+      bg = 'linear-gradient(135deg,#7c3aed,#ec4899)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M9 17V6l10-2v11"/><circle cx="7" cy="17.5" r="2.2"/><circle cx="17" cy="15.5" r="2.2"/></svg>';
+    } else if (id.includes('browser') || id.includes('firefox') || id.includes('opera') || id.includes('duckduckgo')) {
+      bg = 'linear-gradient(135deg,#0284c7,#2563eb)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="8.5"/><ellipse cx="12" cy="12" rx="3.8" ry="8.5"/><path d="M3.8 12h16.4"/></svg>';
+    } else if (id === 'android' || id.includes('com.android.') || id.includes('google.android.gms')) {
+      bg = 'linear-gradient(135deg,#1e293b,#334155)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><rect x="6" y="7" width="12" height="10" rx="2.5"/><path d="M9 7l-1.5-2.5M15 7l1.5-2.5M9.5 11.5h.01M14.5 11.5h.01"/></svg>';
     } else {
       const palette = [
         'linear-gradient(135deg,#2563eb,#38bdf8)',
@@ -1827,10 +2016,12 @@ def render_family_portal_html() -> str:
     const el = document.getElementById('content');
     try {
       if (activeTab === 'net_overview') {
-        const [net, spd, mod] = await Promise.all([
+        const [net, spd, mod, appsPreview, brPreview] = await Promise.all([
           apiGet('/api/network/status'),
           apiGet('/api/network/speed').catch(() => ({})),
           apiGet('/api/network/moderation/status').catch(() => ({})),
+          hasEp('/api/network/apps') ? apiGet('/api/network/apps?top=25&all=true').catch(() => ({})) : Promise.resolve({}),
+          hasEp('/api/network/browsing') ? apiGet('/api/network/browsing?limit=15').catch(() => ({})) : Promise.resolve({}),
         ]);
         const wifi = net.wifi || {};
         const cell = net.cellular || {};
@@ -1842,26 +2033,64 @@ def render_family_portal_html() -> str:
         const totTx = Number(spd.totalBootTxBytes ?? spd.totalTxBytes ?? net.totalTxBytes ?? 0);
         speedHistory.push({ rx: rxRate, tx: txRate });
         if (speedHistory.length > 28) speedHistory.shift();
+
+        const appsList = appsPreview.apps || appsPreview.topApps || [];
+        const userApps = appsList.filter((a) => !a.isSystemApp);
+        const topApps = (userApps.length ? userApps : appsList).slice(0, 6);
+        const fgPkg = brPreview.foregroundPackage || appsPreview.foregroundPackage || '';
+        const fgName = brPreview.foregroundAppName || appsPreview.foregroundAppName || 'None';
+        const fgUrl = brPreview.foregroundActiveUrl || '';
+        const topConsumer = appsList.slice().sort((a, b) => Number(b.totalBytes || 0) - Number(a.totalBytes || 0))[0];
+        const feedPreview = (brPreview.browsingFeed || []).slice(0, 8);
+        const socksPreview = (brPreview.activeRemoteSockets || []).slice(0, 6);
+
         el.innerHTML = `
+          ${fgName !== 'None' ? `
+          <div class="card" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px">
+            <div class="app-cell">
+              ${appIconHtml(fgName, fgPkg)}
+              <div>
+                <div class="sub">Currently Open on Device</div>
+                <strong style="font-size:1.05rem">${esc(fgName)}</strong>
+                <div class="mono sub">${esc(fgUrl || fgPkg)}</div>
+              </div>
+            </div>
+            <div class="row">
+              <span class="badge ok">Foreground</span>
+              ${topConsumer && Number(topConsumer.totalBytes || 0) > 0 ? `<span class="badge">Top Data: ${esc(topConsumer.appName)} (${esc(topConsumer.totalRxMB ?? 0)} MB)</span>` : ''}
+            </div>
+          </div>` : ''}
           <div class="stats">
             <div class="stat"><div class="stat-k">Connection</div><div class="stat-v">${esc(net.activeTransport || net.transport || net.networkType || (net.isWifi ? 'Wi-Fi' : 'Active'))}</div></div>
             <div class="stat"><div class="stat-k">Live Download / Upload</div><div class="stat-v">${esc(dlText)} / ${esc(ulText)}</div></div>
-            <div class="stat"><div class="stat-k">DNS Firewall Monitor</div><div class="stat-v">${mod.isVpnActive ? 'ACTIVE' : 'Standby'}</div></div>
+            <div class="stat"><div class="stat-k">DNS Monitor</div><div class="stat-v">${mod.isVpnActive ? 'ACTIVE' : 'Standby'}</div></div>
             <div class="stat"><div class="stat-k">Intercepted / Blocked</div><div class="stat-v">${esc(mod.totalIntercepted ?? 0)} / ${esc(mod.totalBlocked ?? 0)}</div></div>
-            <div class="stat"><div class="stat-k">Private DNS</div><div class="stat-v">${esc(mod.privateDnsMode || 'Default')}</div></div>
+            <div class="stat"><div class="stat-k">Total Boot RX / TX</div><div class="stat-v">${fmtBytes(totRx)} / ${fmtBytes(totTx)}</div></div>
           </div>
           <div class="card">
             <h2>Live Throughput History <span class="sub">Blue = RX | Purple = TX</span></h2>
             <div class="spark">${renderSparkline()}</div>
           </div>
-          <div class="card">
-            <h2>Network Station Details</h2>
-            <div class="tbl-wrap"><table><tbody>
-              <tr><th>SSID / Carrier</th><td>${esc(wifi.ssid || net.ssid || cell.carrierName || net.carrierName || '—')}</td></tr>
-              <tr><th>IP / Link Speed</th><td>${esc(wifi.ipAddress || net.ipAddress || '—')} (${esc(wifi.linkSpeedMbps ?? net.linkSpeedMbps ?? spd.linkSpeedMbps ?? '—')} Mbps)</td></tr>
-              <tr><th>Total Boot RX / TX</th><td>${fmtBytes(totRx)} / ${fmtBytes(totTx)}</td></tr>
-              <tr><th>Active Filter Categories</th><td>${esc((mod.enabledCategories || []).join(', ') || 'None')}</td></tr>
-            </tbody></table></div>
+          <div class="grid2">
+            <div class="card">
+              <h2>Top Active Apps ${hasEp('/api/network/apps') ? `<button id="jumpAppsBtn" type="button" class="sec sm">View All &rarr;</button>` : ''}</h2>
+              <div class="tbl-wrap"><table><tbody>
+                ${topApps.map((a) => `<tr class="clickable app-row" data-pkg="${esc(a.packageName || a.appName)}">
+                  <td><div class="app-cell">${appIconHtml(a.appName, a.packageName, a.iconBase64 || a.iconDataUrl)}<div><strong>${esc(a.appName)}</strong><div class="sub mono">${esc(a.latestDomainOrUrl || a.packageName)}</div></div></div></td>
+                  <td>${esc(a.downloadKBps ?? 0)}/${esc(a.uploadKBps ?? 0)} KB/s</td>
+                  <td>${esc(a.totalRxMB ?? 0)} MB</td>
+                </tr>`).join('') || '<tr><td colspan="3" class="sub">No app traffic data yet.</td></tr>'}
+              </tbody></table></div>
+            </div>
+            <div class="card">
+              <h2>Network Details &amp; Requests ${hasEp('/api/network/browsing') ? `<button id="jumpReqBtn" type="button" class="sec sm">Live Requests &rarr;</button>` : ''}</h2>
+              <div class="tbl-wrap"><table><tbody>
+                <tr><th>Wi-Fi / Carrier</th><td>${esc(wifi.ssid || cell.carrierName || '—')} (${esc(wifi.ipAddress || '—')})</td></tr>
+                <tr><th>Signal / Link</th><td>${esc(wifi.rssiDbm != null ? wifi.rssiDbm + ' dBm' : '—')} / ${esc(wifi.linkSpeedMbps ?? '—')} Mbps</td></tr>
+                <tr><th>Private DNS</th><td>${esc(mod.privateDnsMode || 'Default')}</td></tr>
+                <tr><th>Active Feed / Sockets</th><td>${feedPreview.length} domain events, ${socksPreview.length} sockets</td></tr>
+              </tbody></table></div>
+            </div>
           </div>`;
       } else if (activeTab === 'net_apps') {
         const data = await apiGet('/api/network/apps?top=80&all=true');
@@ -1869,7 +2098,8 @@ def render_family_portal_html() -> str:
         const appMetric = (a) => Number(a.totalBytes || 0) || ((Number(a.rxBytes || 0) + Number(a.txBytes || 0))) || ((Number(a.totalRxMB || 0) + Number(a.totalTxMB || 0)) * 1048576) || ((Number(a.downloadKBps || 0) + Number(a.uploadKBps || 0)) * 1024);
         const maxAppBytes = Math.max(1, ...appsAll.map(appMetric));
         const apps = appsAll.filter((a) => {
-          if (!showZeroApps && appMetric(a) <= 0 && !a.isForeground && !a.latestDomainOrUrl && !(a.activeSocketsCount > 0)) return false;
+          if (appFilterMode === 'user' && a.isSystemApp && !a.isForeground && appMetric(a) <= 0) return false;
+          if (appFilterMode === 'active' && appMetric(a) <= 0 && !a.isForeground && !a.latestDomainOrUrl && !(a.activeSocketsCount > 0)) return false;
           return !q || JSON.stringify(a).toLowerCase().includes(q);
         });
         el.innerHTML = `
@@ -1878,7 +2108,9 @@ def render_family_portal_html() -> str:
             <h2>
               <span>Per-App Network Traffic (${apps.length} / ${appsAll.length})</span>
               <span class="row">
-                <button id="toggleZeroBtn" type="button" class="sec sm">${showZeroApps ? 'Active Traffic Only' : 'Show All Apps'}</button>
+                <button data-appfilter="user" type="button" class="${appFilterMode === 'user' ? '' : 'sec'} sm">User Apps</button>
+                <button data-appfilter="active" type="button" class="${appFilterMode === 'active' ? '' : 'sec'} sm">Active Only</button>
+                <button data-appfilter="all" type="button" class="${appFilterMode === 'all' ? '' : 'sec'} sm">All (Inc. System)</button>
               </span>
             </h2>
             <div class="tbl-wrap"><table>
@@ -2144,12 +2376,25 @@ def render_family_portal_html() -> str:
 
   function resetTimer() {
     clearInterval(timer);
-    const ms = Number(document.getElementById('autoRefresh').value || 0);
+    const rawMs = Number(document.getElementById('autoRefresh').value || 0);
+    const ms = (rawMs > 0 && profile && !profile.phoneConnected) ? Math.max(rawMs, 10000) : rawMs;
     if (ms > 0) timer = setInterval(async () => {
-      try { profile = await apiGet('/me'); } catch {}
+      if (document.visibilityState === 'hidden') return;
+      try {
+        profile = await apiGet('/me');
+        const pb = document.getElementById('phoneBadge');
+        pb.textContent = profile.phoneConnected ? 'Phone Online' : 'Phone Offline';
+        pb.className = 'badge ' + (profile.phoneConnected ? 'ok' : 'bad');
+      } catch {}
       await loadTab();
     }, ms);
   }
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible' && profile) {
+      try { profile = await apiGet('/me'); } catch {}
+      await loadTab();
+    }
+  });
 
   document.getElementById('permBtn').addEventListener('click', () => {
     if (!profile) return;
@@ -2176,13 +2421,19 @@ def render_family_portal_html() -> str:
   document.getElementById('filterInput').addEventListener('input', () => loadTab());
 
   document.getElementById('content').addEventListener('click', async (ev) => {
+    const filterBtn = ev.target.closest('[data-appfilter]');
+    if (filterBtn) {
+      appFilterMode = filterBtn.getAttribute('data-appfilter') || 'user';
+      return loadTab();
+    }
     const appRow = ev.target.closest('.app-row');
     if (appRow) return inspectApp(appRow.getAttribute('data-pkg'));
     const id = ev.target?.id;
     try {
-      if (id === 'toggleZeroBtn') {
-        showZeroApps = !showZeroApps;
-        await loadTab();
+      if (id === 'jumpAppsBtn') {
+        activeTab = 'net_apps'; renderTabs(); await loadTab();
+      } else if (id === 'jumpReqBtn') {
+        activeTab = 'net_browsing'; renderTabs(); await loadTab();
       } else if (id === 'siteCheckBtn') {
         const tgt = document.getElementById('siteCheckInput').value.trim();
         if (!tgt) return;
