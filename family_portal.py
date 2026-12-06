@@ -1526,6 +1526,11 @@ def render_family_portal_html() -> str:
   .toast{position:fixed;right:16px;bottom:16px;background:#16243d;border:1px solid var(--accent);color:var(--text);padding:10px 14px;border-radius:10px;font-size:0.84rem;display:none;z-index:70}
   .shot{max-width:100%;max-height:70vh;border-radius:10px;border:1px solid var(--border);display:block;margin:0 auto}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .app-cell{display:flex;align-items:center;gap:10px;min-width:170px}
+  .app-ico{width:32px;height:32px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;overflow:hidden;border:1px solid rgba(255,255,255,.12);box-shadow:0 2px 6px rgba(0,0,0,.35)}
+  .app-ico svg{width:20px;height:20px;display:block}
+  .app-ico img{width:100%;height:100%;object-fit:cover;display:block}
+  .info-note{padding:10px 12px;border-radius:9px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.35);color:#bae6fd;font-size:0.81rem;margin-bottom:12px}
 </style>
 </head>
 <body>
@@ -1592,7 +1597,92 @@ def render_family_portal_html() -> str:
   let profile = null;
   let activeTab = '';
   let timer = null;
+  let showZeroApps = true;
   const speedHistory = [];
+
+  function appIconHtml(appName, pkg, iconData) {
+    const rawIcon = String(iconData || '').trim();
+    if (rawIcon.startsWith('data:image/')) {
+      return `<span class="app-ico"><img src="${esc(rawIcon)}" alt=""></span>`;
+    }
+    if (rawIcon && /^[A-Za-z0-9+/=]{20,}$/.test(rawIcon)) {
+      return `<span class="app-ico"><img src="data:image/png;base64,${esc(rawIcon)}" alt=""></span>`;
+    }
+    const id = `${pkg || ''} ${appName || ''}`.toLowerCase();
+    let bg = '';
+    let svg = '';
+    if (id.includes('youtube')) {
+      bg = 'linear-gradient(135deg,#dc2626,#ef4444)';
+      svg = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M10 15.5l6-3.5-6-3.5v7zM21.5 7.2a2.8 2.8 0 00-2-2C17.8 4.7 12 4.7 12 4.7s-5.8 0-7.5.5a2.8 2.8 0 00-2 2C2 9 2 12 2 12s0 3 .5 4.8a2.8 2.8 0 002 2c1.7.5 7.5.5 7.5.5s5.8 0 7.5-.5a2.8 2.8 0 002-2C22 15 22 12 22 12s0-3-.5-4.8z" opacity=".25"/><path d="M9.75 8.5v7l6.25-3.5-6.25-3.5z"/></svg>';
+    } else if (id.includes('instagram')) {
+      bg = 'linear-gradient(135deg,#f59e0b,#ec4899 55%,#7c3aed)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><circle cx="12" cy="12" r="3.8"/><circle cx="17.2" cy="6.8" r="1" fill="#fff" stroke="none"/></svg>';
+    } else if (id.includes('whatsapp')) {
+      bg = 'linear-gradient(135deg,#16a34a,#22c55e)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M12 3.5a8.5 8.5 0 00-7.4 12.7L3.5 20.5l4.4-1.1A8.5 8.5 0 1012 3.5z"/><path d="M9.2 9.4c.3-.5.7-.5 1 0l.8 1.4c.2.3.1.6-.1.9l-.4.5c.5.9 1.3 1.7 2.2 2.2l.5-.4c.3-.2.6-.3.9-.1l1.4.8c.5.3.5.7 0 1-.8.7-2 .9-3.4.3-1.8-.8-3.6-2.6-4.4-4.4-.6-1.4-.4-2.6.5-3.2z" fill="#fff" stroke="none"/></svg>';
+    } else if (id.includes('brave')) {
+      bg = 'linear-gradient(135deg,#ea580c,#fb923c)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M12 3l7 3v5c0 4.7-3 8.5-7 10-4-1.5-7-5.3-7-10V6l7-3z"/><path d="M9 10l3 2 3-2M9.5 14.5L12 16l2.5-1.5"/></svg>';
+    } else if (id.includes('chrome')) {
+      bg = 'linear-gradient(135deg,#2563eb,#16a34a 55%,#eab308)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.4" fill="#fff" stroke="none"/><path d="M12 8.6h7.8M8.9 13.7L5 7M15.1 13.7L11.2 20.4"/></svg>';
+    } else if (id.includes('telegram')) {
+      bg = 'linear-gradient(135deg,#0284c7,#38bdf8)';
+      svg = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M20.6 4.4L3.2 11.2c-1 .4-.9 1.8.1 2.1l4.3 1.4 1.7 5.2c.3.9 1.4 1.1 2 .4l2.4-2.6 4.4 3.2c.8.6 1.9.1 2.1-.8l2.5-14c.2-1.1-.9-2.1-2.1-1.7z"/></svg>';
+    } else if (id.includes('kavach')) {
+      bg = 'linear-gradient(135deg,#0ea5e9,#6366f1)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M12 3l7.5 3.2v5.4c0 4.8-3.2 8.7-7.5 10.2C7.7 20.3 4.5 16.4 4.5 11.6V6.2L12 3z"/><path d="M9.5 12.2l1.8 1.8 3.6-4"/></svg>';
+    } else if (id.includes('termux')) {
+      bg = 'linear-gradient(135deg,#0f172a,#334155)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M5 7l5 5-5 5M12 17h7"/></svg>';
+    } else if (id.includes('spotify')) {
+      bg = 'linear-gradient(135deg,#15803d,#22c55e)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round"><path d="M6.5 9.2c3.8-1 8-.7 11.2.9M7.5 12.6c3.1-.8 6.5-.5 9.2.8M8.5 15.8c2.4-.6 5-.4 7 .6"/></svg>';
+    } else if (id.includes('facebook') || id.includes('katana')) {
+      bg = 'linear-gradient(135deg,#1d4ed8,#3b82f6)';
+      svg = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M13.5 21v-7.5H16l.4-3h-2.9V8.6c0-.9.3-1.5 1.5-1.5h1.5V4.4c-.3 0-1.2-.1-2.3-.1-2.3 0-3.8 1.4-3.8 4v2.2H8v3h2.4V21h3.1z"/></svg>';
+    } else if (id.includes('twitter') || id === 'x') {
+      bg = 'linear-gradient(135deg,#111827,#374151)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M5 4l14 16M19 4L5 20"/></svg>';
+    } else if (id.includes('discord')) {
+      bg = 'linear-gradient(135deg,#4f46e5,#6366f1)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9"><rect x="4" y="6" width="16" height="11" rx="4"/><circle cx="9.5" cy="11.5" r="1.2" fill="#fff"/><circle cx="14.5" cy="11.5" r="1.2" fill="#fff"/></svg>';
+    } else if (id.includes('gmail') || id.includes('mail')) {
+      bg = 'linear-gradient(135deg,#dc2626,#f97316)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M4 7l8 6 8-6"/></svg>';
+    } else if (id.includes('maps')) {
+      bg = 'linear-gradient(135deg,#059669,#38bdf8)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M12 20s6-5.6 6-10.5a6 6 0 10-12 0C6 14.4 12 20 12 20z"/><circle cx="12" cy="9.5" r="2" fill="#fff"/></svg>';
+    } else if (id.includes('vending') || id.includes('play store')) {
+      bg = 'linear-gradient(135deg,#0284c7,#22c55e)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M6 4.5l13 7.5-13 7.5V4.5z"/></svg>';
+    } else if (id.includes('settings')) {
+      bg = 'linear-gradient(135deg,#475569,#64748b)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 4v2m0 12v2M4 12h2m12 0h2m-2.3-5.7l-1.4 1.4m-8.6 8.6l-1.4 1.4m0-11.4l1.4 1.4m8.6 8.6l1.4 1.4"/></svg>';
+    } else if (id.includes('netflix')) {
+      bg = 'linear-gradient(135deg,#991b1b,#dc2626)';
+      svg = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M7 4h3l4 10.5V4h3v16h-3L10 9.5V20H7V4z"/></svg>';
+    } else if (id.includes('github')) {
+      bg = 'linear-gradient(135deg,#1e293b,#475569)';
+      svg = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><circle cx="12" cy="12" r="8"/><path d="M9.5 16.5c-2 .5-2.5-1-3.5-1.2m6 3.2v-2.8a2.5 2.5 0 00-.7-1.9c2.2-.2 4.5-1.1 4.5-4.8 0-1-.4-1.9-1-2.6.1-.3.4-1.3-.1-2.6 0 0-.8-.3-2.7 1a9.2 9.2 0 00-4.8 0c-1.9-1.3-2.7-1-2.7-1-.5 1.3-.2 2.3-.1 2.6-.6.7-1 1.6-1 2.6 0 3.7 2.3 4.6 4.5 4.8a2.2 2.2 0 00-.6 1.7v3"/></svg>';
+    } else {
+      const palette = [
+        'linear-gradient(135deg,#2563eb,#38bdf8)',
+        'linear-gradient(135deg,#7c3aed,#a855f7)',
+        'linear-gradient(135deg,#059669,#10b981)',
+        'linear-gradient(135deg,#d97706,#f59e0b)',
+        'linear-gradient(135deg,#e11d48,#fb7185)',
+        'linear-gradient(135deg,#0891b2,#22d3ee)',
+      ];
+      let h = 0;
+      for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+      bg = palette[h % palette.length];
+      const label = (appName || pkg || '?').trim();
+      const letters = label.split(/\\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase() || label.slice(0, 2).toUpperCase();
+      svg = `<svg viewBox="0 0 24 24"><text x="12" y="16" text-anchor="middle" fill="#fff" font-size="11" font-weight="700" font-family="system-ui,sans-serif">${esc(letters)}</text></svg>`;
+    }
+    return `<span class="app-ico" style="background:${bg}">${svg}</span>`;
+  }
 
   function toast(msg) {
     const el = document.getElementById('toast');
@@ -1702,15 +1792,20 @@ def render_family_portal_html() -> str:
   async function inspectApp(pkg) {
     try {
       const res = await apiPost('/api/network/app/inspect', { target: pkg, limit: 35 });
-      const conns = res.connections || res.recentDomains || res.domains || [];
+      const conns = res.connections || res.activeSockets || res.visitedDomains || res.recentDomains || res.domains || [];
+      const dlText = res.rxFormatted || (res.totalRxMB != null ? `${res.totalRxMB} MB (${res.downloadKBps || 0} KB/s)` : fmtBytes(res.rxBytes || 0));
+      const ulText = res.txFormatted || (res.totalTxMB != null ? `${res.totalTxMB} MB (${res.uploadKBps || 0} KB/s)` : fmtBytes(res.txBytes || 0));
       showModal(`App Traffic — ${res.appName || pkg}`, `
-        <div class="sub mono" style="margin-bottom:10px">${esc(res.packageName || pkg)}</div>
+        <div class="app-cell" style="margin-bottom:10px">
+          ${appIconHtml(res.appName || pkg, res.packageName || pkg, res.iconBase64 || res.iconDataUrl)}
+          <div><strong>${esc(res.appName || pkg)}</strong><div class="mono sub">${esc(res.packageName || pkg)}</div></div>
+        </div>
         <div class="stats">
-          <div class="stat"><div class="stat-k">Download</div><div class="stat-v">${esc(res.rxFormatted || fmtBytes(res.rxBytes || 0))}</div></div>
-          <div class="stat"><div class="stat-k">Upload</div><div class="stat-v">${esc(res.txFormatted || fmtBytes(res.txBytes || 0))}</div></div>
+          <div class="stat"><div class="stat-k">Download</div><div class="stat-v">${esc(dlText)}</div></div>
+          <div class="stat"><div class="stat-k">Upload</div><div class="stat-v">${esc(ulText)}</div></div>
         </div>
         ${conns.length ? `<div class="tbl-wrap"><table><thead><tr><th>Destination</th><th>Details</th></tr></thead><tbody>
-          ${conns.map((c) => `<tr><td class="mono">${esc(c.domain || c.host || c.remoteIp || JSON.stringify(c))}</td><td>${esc(c.status || c.port || '')}</td></tr>`).join('')}
+          ${conns.map((c) => `<tr><td class="mono">${esc(c.domainOrUrl || c.resolvedDomain || c.domain || c.host || c.remoteEndpoint || c.remoteIp || JSON.stringify(c))}</td><td>${esc(c.action || c.state || c.remoteService || c.source || '')}</td></tr>`).join('')}
         </tbody></table></div>` : `<pre class="mono">${esc(JSON.stringify(res, null, 2))}</pre>`}
       `);
     } catch (e) {
@@ -1737,15 +1832,21 @@ def render_family_portal_html() -> str:
           apiGet('/api/network/speed').catch(() => ({})),
           apiGet('/api/network/moderation/status').catch(() => ({})),
         ]);
-        const rxRate = Number(spd.rxBytesPerSec || spd.downloadBps || 0);
-        const txRate = Number(spd.txBytesPerSec || spd.uploadBps || 0);
+        const wifi = net.wifi || {};
+        const cell = net.cellular || {};
+        const rxRate = Number(spd.downloadBytesPerSec ?? spd.rxBytesPerSec ?? spd.downloadBps ?? 0);
+        const txRate = Number(spd.uploadBytesPerSec ?? spd.txBytesPerSec ?? spd.uploadBps ?? 0);
+        const dlText = spd.downloadFormatted || (spd.downloadKBps != null ? `${spd.downloadKBps} KB/s` : `${fmtBytes(rxRate)}/s`);
+        const ulText = spd.uploadFormatted || (spd.uploadKBps != null ? `${spd.uploadKBps} KB/s` : `${fmtBytes(txRate)}/s`);
+        const totRx = Number(spd.totalBootRxBytes ?? spd.totalRxBytes ?? net.totalRxBytes ?? 0);
+        const totTx = Number(spd.totalBootTxBytes ?? spd.totalTxBytes ?? net.totalTxBytes ?? 0);
         speedHistory.push({ rx: rxRate, tx: txRate });
         if (speedHistory.length > 28) speedHistory.shift();
         el.innerHTML = `
           <div class="stats">
-            <div class="stat"><div class="stat-k">Connection</div><div class="stat-v">${esc(net.transport || net.networkType || (net.isWifi ? 'Wi-Fi' : 'Active'))}</div></div>
-            <div class="stat"><div class="stat-k">Live Download / Upload</div><div class="stat-v">${esc(spd.downloadFormatted || fmtBytes(rxRate)+'/s')} / ${esc(spd.uploadFormatted || fmtBytes(txRate)+'/s')}</div></div>
-            <div class="stat"><div class="stat-k">DNS Firewall</div><div class="stat-v">${mod.isVpnActive ? 'ACTIVE' : 'Standby'}</div></div>
+            <div class="stat"><div class="stat-k">Connection</div><div class="stat-v">${esc(net.activeTransport || net.transport || net.networkType || (net.isWifi ? 'Wi-Fi' : 'Active'))}</div></div>
+            <div class="stat"><div class="stat-k">Live Download / Upload</div><div class="stat-v">${esc(dlText)} / ${esc(ulText)}</div></div>
+            <div class="stat"><div class="stat-k">DNS Firewall Monitor</div><div class="stat-v">${mod.isVpnActive ? 'ACTIVE' : 'Standby'}</div></div>
             <div class="stat"><div class="stat-k">Intercepted / Blocked</div><div class="stat-v">${esc(mod.totalIntercepted ?? 0)} / ${esc(mod.totalBlocked ?? 0)}</div></div>
             <div class="stat"><div class="stat-k">Private DNS</div><div class="stat-v">${esc(mod.privateDnsMode || 'Default')}</div></div>
           </div>
@@ -1756,46 +1857,71 @@ def render_family_portal_html() -> str:
           <div class="card">
             <h2>Network Station Details</h2>
             <div class="tbl-wrap"><table><tbody>
-              <tr><th>SSID / Carrier</th><td>${esc(net.ssid || net.carrierName || '—')}</td></tr>
-              <tr><th>IP / Link Speed</th><td>${esc(net.ipAddress || '—')} (${esc(net.linkSpeedMbps ?? spd.linkSpeedMbps ?? '—')} Mbps)</td></tr>
-              <tr><th>Total Session RX / TX</th><td>${fmtBytes(spd.totalRxBytes || net.totalRxBytes || 0)} / ${fmtBytes(spd.totalTxBytes || net.totalTxBytes || 0)}</td></tr>
+              <tr><th>SSID / Carrier</th><td>${esc(wifi.ssid || net.ssid || cell.carrierName || net.carrierName || '—')}</td></tr>
+              <tr><th>IP / Link Speed</th><td>${esc(wifi.ipAddress || net.ipAddress || '—')} (${esc(wifi.linkSpeedMbps ?? net.linkSpeedMbps ?? spd.linkSpeedMbps ?? '—')} Mbps)</td></tr>
+              <tr><th>Total Boot RX / TX</th><td>${fmtBytes(totRx)} / ${fmtBytes(totTx)}</td></tr>
               <tr><th>Active Filter Categories</th><td>${esc((mod.enabledCategories || []).join(', ') || 'None')}</td></tr>
             </tbody></table></div>
           </div>`;
       } else if (activeTab === 'net_apps') {
-        const data = await apiGet('/api/network/apps?top=40');
+        const data = await apiGet('/api/network/apps?top=80&all=true');
         const appsAll = data.apps || data.topApps || [];
-        const maxAppBytes = Math.max(1, ...appsAll.map((a) => Number(a.rxBytes || a.receivedBytes || 0) + Number(a.txBytes || a.transmittedBytes || 0)));
-        const apps = appsAll.filter((a) => !q || JSON.stringify(a).toLowerCase().includes(q));
+        const appMetric = (a) => Number(a.totalBytes || 0) || ((Number(a.rxBytes || 0) + Number(a.txBytes || 0))) || ((Number(a.totalRxMB || 0) + Number(a.totalTxMB || 0)) * 1048576) || ((Number(a.downloadKBps || 0) + Number(a.uploadKBps || 0)) * 1024);
+        const maxAppBytes = Math.max(1, ...appsAll.map(appMetric));
+        const apps = appsAll.filter((a) => {
+          if (!showZeroApps && appMetric(a) <= 0 && !a.isForeground && !a.latestDomainOrUrl && !(a.activeSocketsCount > 0)) return false;
+          return !q || JSON.stringify(a).toLowerCase().includes(q);
+        });
         el.innerHTML = `
+          ${!data.isVpnFirewallActive ? '<div class="info-note">Per-app DNS request logging requires KaVach VPN Monitor ON; Android also restricts byte counters for background apps unless Usage Access or VPN monitor is active.</div>' : ''}
           <div class="card">
-            <h2>Per-App Network Traffic (${apps.length}) <span class="sub">Tap an app row to inspect traffic</span></h2>
+            <h2>
+              <span>Per-App Network Traffic (${apps.length} / ${appsAll.length})</span>
+              <span class="row">
+                <button id="toggleZeroBtn" type="button" class="sec sm">${showZeroApps ? 'Active Traffic Only' : 'Show All Apps'}</button>
+              </span>
+            </h2>
             <div class="tbl-wrap"><table>
-              <thead><tr><th>App</th><th>Traffic Share</th><th>Download (RX)</th><th>Upload (TX)</th><th>Status</th></tr></thead>
+              <thead><tr><th>App</th><th>Share</th><th>Live DL / UL</th><th>Total RX / TX</th><th>Latest Request / Domain</th><th>Status</th></tr></thead>
               <tbody>
                 ${apps.map((a) => {
-                  const tot = Number(a.rxBytes || a.receivedBytes || 0) + Number(a.txBytes || a.transmittedBytes || 0);
-                  const pct = Math.min(100, Math.round((tot / maxAppBytes) * 100));
+                  const tot = appMetric(a);
+                  const pct = tot > 0 ? Math.max(3, Math.min(100, Math.round((tot / maxAppBytes) * 100))) : 0;
                   const pkg = a.packageName || a.appName || '';
+                  const rxTxt = a.rxFormatted || (a.totalRxMB != null ? `${a.totalRxMB} MB` : fmtBytes(a.rxBytes || a.receivedBytes || 0));
+                  const txTxt = a.txFormatted || (a.totalTxMB != null ? `${a.totalTxMB} MB` : fmtBytes(a.txBytes || a.transmittedBytes || 0));
+                  const liveTxt = `${a.downloadKBps ?? 0} / ${a.uploadKBps ?? 0} KB/s`;
+                  const blocked = !!(a.isNetworkBlocked || a.isBlocked);
+                  const dom = a.latestDomainOrUrl || (a.activeSocketsCount ? `${a.activeSocketsCount} active socket(s)` : '—');
                   return `<tr class="clickable app-row" data-pkg="${esc(pkg)}">
-                    <td><strong>${esc(a.appName || a.name || 'Unknown')}</strong><div class="mono sub">${esc(a.packageName || '')}</div></td>
-                    <td style="min-width:110px"><div class="prog"><div class="prog-fill" style="width:${pct}%"></div></div></td>
-                    <td>${esc(a.rxFormatted || fmtBytes(a.rxBytes || a.receivedBytes || 0))}</td>
-                    <td>${esc(a.txFormatted || fmtBytes(a.txBytes || a.transmittedBytes || 0))}</td>
-                    <td>${a.isBlocked ? 'Blocked' : (a.isForeground ? 'Foreground' : 'Monitored')}</td>
+                    <td>
+                      <div class="app-cell">
+                        ${appIconHtml(a.appName || a.name, pkg, a.iconBase64 || a.iconDataUrl)}
+                        <div><strong>${esc(a.appName || a.name || 'Unknown')}</strong><div class="mono sub">${esc(a.packageName || '')}</div></div>
+                      </div>
+                    </td>
+                    <td style="min-width:95px"><div class="prog"><div class="prog-fill" style="width:${pct}%"></div></div></td>
+                    <td>${esc(liveTxt)}</td>
+                    <td>${esc(rxTxt)} / ${esc(txTxt)}</td>
+                    <td class="mono">${esc(dom)}</td>
+                    <td>${blocked ? '<span class="badge bad">Blocked</span>' : (a.isForeground ? '<span class="badge ok">Foreground</span>' : '<span class="badge">Monitored</span>')}</td>
                   </tr>`;
-                }).join('') || '<tr><td colspan="5" class="sub">No matching app traffic reported.</td></tr>'}
+                }).join('') || '<tr><td colspan="6" class="sub">No matching apps reported.</td></tr>'}
               </tbody>
             </table></div>
           </div>`;
       } else if (activeTab === 'net_browsing') {
         const [br, ana] = await Promise.all([
-          apiGet('/api/network/browsing?limit=40').catch(() => ({})),
-          apiGet('/api/network/moderation/analytics?top=25').catch(() => ({})),
+          apiGet('/api/network/browsing?limit=60').catch(() => ({})),
+          apiGet('/api/network/moderation/analytics?top=30').catch(() => ({})),
         ]);
+        const tabs = br.activeBrowserTabs || [];
         const feed = (br.browsingFeed || br.recentDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
-        const top = (ana.topBlockedDomains || ana.topDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        const sockets = (br.activeRemoteSockets || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        const topQ = (ana.topQueriedDomains || ana.topDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        const topB = (ana.topBlockedDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
         el.innerHTML = `
+          ${!br.isVpnDnsMonitorActive ? '<div class="info-note">Device DNS Monitor is currently <strong>Standby</strong>. Start the Network Monitor VPN in KaVach to capture every DNS query &amp; domain request across all apps in real time.</div>' : ''}
           ${hasEp('/api/network/moderation/inspect-site') ? `
           <div class="card">
             <h2>Site Safety &amp; Metadata Check</h2>
@@ -1805,29 +1931,63 @@ def render_family_portal_html() -> str:
             </div>
             <div id="siteCheckOut" class="mono sub" style="margin-top:8px"></div>
           </div>` : ''}
+          ${tabs.length ? `
           <div class="card">
-            <h2>Active Browsing &amp; Connections</h2>
+            <h2>Active Browser Tabs (${tabs.length})</h2>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>App</th><th>URL</th></tr></thead>
+              <tbody>${tabs.map((t) => `<tr><td><div class="app-cell">${appIconHtml(t.appName, t.packageName)}<span>${esc(t.appName || t.packageName)}</span></div></td><td class="mono">${esc(t.activeUrl || '')}</td></tr>`).join('')}</tbody>
+            </table></div>
+          </div>` : ''}
+          <div class="card">
+            <h2>Live App &amp; DNS Network Requests (${feed.length})</h2>
             <div class="sub" style="margin-bottom:8px">Foreground: ${esc(br.foregroundAppName || 'None')} ${br.foregroundActiveUrl ? ' — ' + esc(br.foregroundActiveUrl) : ''}</div>
             <div class="tbl-wrap"><table>
-              <thead><tr><th>Time</th><th>App</th><th>Domain / Destination</th><th>Action</th></tr></thead>
+              <thead><tr><th>Time</th><th>App</th><th>Domain / URL</th><th>Source</th><th>Action</th></tr></thead>
               <tbody>
                 ${feed.map((f) => `<tr>
                   <td>${esc(f.formattedTime || f.time || '—')}</td>
-                  <td>${esc(f.appName || f.packageName || '—')}</td>
-                  <td class="mono">${esc(f.domain || f.host || f.url || f.remoteIp || '—')}</td>
+                  <td><div class="app-cell">${appIconHtml(f.appName, f.packageName)}<span>${esc(f.appName || f.packageName || '—')}</span></div></td>
+                  <td class="mono">${esc(f.domainOrUrl || f.domain || f.host || f.url || f.remoteIp || '—')}</td>
+                  <td>${esc(f.source || '—')}</td>
                   <td>${esc(f.status || f.action || (f.blocked ? 'BLOCKED' : 'ALLOWED'))}</td>
-                </tr>`).join('') || '<tr><td colspan="4" class="sub">No recent browsing feed events.</td></tr>'}
+                </tr>`).join('') || '<tr><td colspan="5" class="sub">No DNS/domain requests recorded yet while monitor is standby.</td></tr>'}
               </tbody>
             </table></div>
           </div>
           <div class="card">
-            <h2>Top Domains / Hits</h2>
+            <h2>Active Remote Sockets (${sockets.length})</h2>
             <div class="tbl-wrap"><table>
-              <thead><tr><th>Domain</th><th>Hits</th></tr></thead>
+              <thead><tr><th>App</th><th>Protocol</th><th>Destination</th><th>Service / State</th></tr></thead>
               <tbody>
-                ${top.map((d) => `<tr><td class="mono">${esc(d.domain || d.host)}</td><td>${esc(d.hits ?? d.blockedCount ?? d.count ?? 0)}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No domain analytics yet.</td></tr>'}
+                ${sockets.map((s) => `<tr>
+                  <td><div class="app-cell">${appIconHtml(s.appName, s.packageName)}<span>${esc(s.appName || s.packageName || '—')}</span></div></td>
+                  <td>${esc(s.protocol || 'TCP')}</td>
+                  <td class="mono">${esc(s.resolvedDomain || s.remoteEndpoint || `${s.remoteIp || ''}:${s.remotePort || ''}`)}</td>
+                  <td>${esc(s.remoteService || '')} ${esc(s.state || '')}</td>
+                </tr>`).join('') || '<tr><td colspan="4" class="sub">No active remote sockets exposed by Android OS.</td></tr>'}
               </tbody>
             </table></div>
+          </div>
+          <div class="grid2">
+            <div class="card">
+              <h2>Top Queried Domains (${topQ.length})</h2>
+              <div class="tbl-wrap"><table>
+                <thead><tr><th>Domain</th><th>Hits</th></tr></thead>
+                <tbody>
+                  ${topQ.map((d) => `<tr><td class="mono">${esc(d.domain || d.host)}</td><td>${esc(d.hits ?? d.count ?? d.queries ?? 0)}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No queried domains yet.</td></tr>'}
+                </tbody>
+              </table></div>
+            </div>
+            <div class="card">
+              <h2>Top Blocked Domains (${topB.length})</h2>
+              <div class="tbl-wrap"><table>
+                <thead><tr><th>Domain</th><th>Blocked</th></tr></thead>
+                <tbody>
+                  ${topB.map((d) => `<tr><td class="mono">${esc(d.domain || d.host)}</td><td>${esc(d.hits ?? d.blockedCount ?? d.count ?? 0)}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No blocked domains yet.</td></tr>'}
+                </tbody>
+              </table></div>
+            </div>
           </div>`;
       } else if (activeTab === 'net_logs') {
         const [logsRes, rulesRes, catsRes] = await Promise.all([
@@ -1918,7 +2078,7 @@ def render_family_portal_html() -> str:
           ${bat ? `<div class="card"><h2>Battery &amp; Device Health</h2><pre class="mono">${esc(JSON.stringify(bat, null, 2))}</pre></div>` : ''}
           ${apps ? `<div class="card"><h2>App Usage Summary</h2><div class="tbl-wrap"><table>
             <thead><tr><th>App</th><th>Usage</th></tr></thead>
-            <tbody>${usageList.map((u) => `<tr><td>${esc(u.appName || u.packageName)}</td><td>${esc(u.totalTimeFormatted || u.usageMinutes || u.totalTimeMs || '—')}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No usage data</td></tr>'}</tbody>
+            <tbody>${usageList.map((u) => `<tr><td><div class="app-cell">${appIconHtml(u.appName, u.packageName, u.iconBase64 || u.iconDataUrl)}<span>${esc(u.appName || u.packageName)}</span></div></td><td>${esc(u.totalTimeFormatted || u.usageMinutes || u.totalTimeMs || '—')}</td></tr>`).join('') || '<tr><td colspan="2" class="sub">No usage data</td></tr>'}</tbody>
           </table></div></div>` : ''}`;
       } else if (activeTab === 'security') {
         const [sec, shield] = await Promise.all([
@@ -2020,7 +2180,10 @@ def render_family_portal_html() -> str:
     if (appRow) return inspectApp(appRow.getAttribute('data-pkg'));
     const id = ev.target?.id;
     try {
-      if (id === 'siteCheckBtn') {
+      if (id === 'toggleZeroBtn') {
+        showZeroApps = !showZeroApps;
+        await loadTab();
+      } else if (id === 'siteCheckBtn') {
         const tgt = document.getElementById('siteCheckInput').value.trim();
         if (!tgt) return;
         const r = await apiPost('/api/network/moderation/inspect-site', { target: tgt });
