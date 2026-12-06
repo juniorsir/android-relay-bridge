@@ -1182,33 +1182,6 @@ def render_admin_family_html(nonce: str = "") -> str:
   </section>
 </div>
 <div id="toast" class="toast"></div>
-<div id="editBg" style="position:fixed;inset:0;background:rgba(2,6,15,.76);display:none;align-items:center;justify-content:center;padding:16px;z-index:60">
-  <div class="card" style="width:100%;max-width:520px;margin:0">
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <h2 style="margin:0">Edit Member Access</h2>
-      <button id="editCloseBtn" type="button" class="sec sm">Close</button>
-    </div>
-    <input id="eId" type="hidden">
-    <label for="eName">Display Name</label>
-    <input id="eName" type="text" maxlength="64">
-    <label for="ePasscode">New Passcode (optional — leave blank to keep unchanged)</label>
-    <input id="ePasscode" type="text" placeholder="Enter new passcode or leave blank" maxlength="32">
-    <label>Scopes</label>
-    <div id="editScopes" class="scopes"></div>
-    <div class="row" style="margin-top:12px">
-      <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
-        <input id="eReadOnly" type="checkbox"> Enforce Read-Only Guard
-      </label>
-      <div style="flex:1">
-        <label for="eExpiry" style="margin-top:0">Reset Expiry (hours, 0 = Never)</label>
-        <input id="eExpiry" type="number" min="0" step="1" placeholder="Keep current">
-      </div>
-    </div>
-    <div class="row" style="margin-top:14px">
-      <button id="saveEditBtn" type="button">Save Changes</button>
-    </div>
-  </div>
-</div>
 
 <script nonce="__CSP_NONCE__">
 (() => {
@@ -1873,33 +1846,6 @@ def render_family_portal_html(nonce: str = "") -> str:
   </div>
 </div>
 <div id="toast" class="toast"></div>
-<div id="editBg" style="position:fixed;inset:0;background:rgba(2,6,15,.76);display:none;align-items:center;justify-content:center;padding:16px;z-index:60">
-  <div class="card" style="width:100%;max-width:520px;margin:0">
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <h2 style="margin:0">Edit Member Access</h2>
-      <button id="editCloseBtn" type="button" class="sec sm">Close</button>
-    </div>
-    <input id="eId" type="hidden">
-    <label for="eName">Display Name</label>
-    <input id="eName" type="text" maxlength="64">
-    <label for="ePasscode">New Passcode (optional — leave blank to keep unchanged)</label>
-    <input id="ePasscode" type="text" placeholder="Enter new passcode or leave blank" maxlength="32">
-    <label>Scopes</label>
-    <div id="editScopes" class="scopes"></div>
-    <div class="row" style="margin-top:12px">
-      <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--text)">
-        <input id="eReadOnly" type="checkbox"> Enforce Read-Only Guard
-      </label>
-      <div style="flex:1">
-        <label for="eExpiry" style="margin-top:0">Reset Expiry (hours, 0 = Never)</label>
-        <input id="eExpiry" type="number" min="0" step="1" placeholder="Keep current">
-      </div>
-    </div>
-    <div class="row" style="margin-top:14px">
-      <button id="saveEditBtn" type="button">Save Changes</button>
-    </div>
-  </div>
-</div>
 
 <script nonce="__CSP_NONCE__">
 (() => {
@@ -1920,6 +1866,7 @@ def render_family_portal_html(nonce: str = "") -> str:
   let activeTab = '';
   let timer = null;
   let appFilterMode = 'user';
+  let lastReqs = [];
   const speedHistory = [];
 
   function appIconHtml(appName, pkg, iconData) {
@@ -2168,6 +2115,63 @@ def render_family_portal_html(nonce: str = "") -> str:
     }
   }
 
+  async function inspectRequest(req) {
+    if (!req) return;
+    const dom = req.domainOrUrl || req.domain || req.resolvedDomain || req.host || req.url || req.remoteEndpoint || req.remoteIp || '';
+    const pkg = req.packageName || '';
+    const appN = req.appName || pkg || 'Unknown App';
+    const tsMs = req.timestampMs || req.timestamp || 0;
+    const when = req.formattedTime || (tsMs ? new Date(Number(tsMs)).toLocaleString() : '—');
+    const act = req.action || req.status || req.state || 'LOG';
+    const src = req.source || req.queryType || req.protocol || 'DNS_QUERY';
+
+    showModal('Network Request Detail', `
+      <div class="app-cell" style="margin-bottom:10px">
+        ${appIconHtml(appN, pkg)}
+        <div><strong>${esc(appN)}</strong><div class="mono sub">${esc(pkg || 'Unknown package')}</div></div>
+      </div>
+      <div class="tbl-wrap" style="margin-bottom:10px"><table><tbody>
+        <tr><th>Target / Domain</th><td class="mono">${esc(dom || '—')}</td></tr>
+        <tr><th>Time</th><td>${esc(when)}</td></tr>
+        <tr><th>Source / Protocol</th><td>${esc(src)}</td></tr>
+        <tr><th>Action / Reason</th><td>${esc(act)} ${req.reason ? `(${esc(req.reason)})` : ''}</td></tr>
+        ${req.pageTitle ? `<tr><th>Page Title</th><td>${esc(req.pageTitle)}</td></tr>` : ''}
+        ${req.remoteIp ? `<tr><th>Remote Endpoint</th><td class="mono">${esc(req.remoteIp)}:${esc(req.remotePort || '')} (${esc(req.remoteService || '')})</td></tr>` : ''}
+      </tbody></table></div>
+      <div id="reqSiteMeta" class="info-note">Loading live site metadata &amp; app context...</div>
+      <details><summary class="sub" style="cursor:pointer">Raw Request Metadata JSON</summary><pre class="mono" style="margin-top:8px">${esc(JSON.stringify(req, null, 2))}</pre></details>
+      <div class="sub" style="margin-top:8px">Note: HTTPS/TLS request payloads, HTTP headers &amp; response bodies are encrypted by Android/TLS and are not decrypted.</div>
+    `);
+
+    const box = document.getElementById('reqSiteMeta');
+    if (!box) return;
+    try {
+      const tasks = [];
+      if (dom && !/^\\d+\\.\\d+\\.\\d+\\.\\d+/.test(dom) && hasEp('/api/network/moderation/inspect-site')) {
+        tasks.push(apiPost('/api/network/moderation/inspect-site', { target: dom }).catch(() => null));
+      } else {
+        tasks.push(Promise.resolve(null));
+      }
+      if (pkg && hasEp('/api/network/app/inspect')) {
+        tasks.push(apiPost('/api/network/app/inspect', { target: pkg, limit: 15 }).catch(() => null));
+      } else {
+        tasks.push(Promise.resolve(null));
+      }
+      const [siteInfo, appInfo] = await Promise.all(tasks);
+      const parts = [];
+      if (siteInfo && siteInfo.success) {
+        parts.push(`<div><strong>Site Metadata (${esc(siteInfo.rootDomain || dom)}):</strong> ${esc(siteInfo.pageTitle || 'No title')} — verdict: <strong>${esc(siteInfo.triggerSource || 'CLEAN')}</strong> (score ${esc(siteInfo.confidenceScore ?? 0)}%)</div>`);
+        if (siteInfo.metaDescription) parts.push(`<div class="sub" style="margin-top:4px">${esc(siteInfo.metaDescription)}</div>`);
+      }
+      if (appInfo && appInfo.success) {
+        parts.push(`<div style="margin-top:6px"><strong>App Context (UID ${esc(appInfo.uid ?? '—')}):</strong> Live ${esc(appInfo.downloadKBps ?? 0)}/${esc(appInfo.uploadKBps ?? 0)} KB/s, Total ${esc(appInfo.totalRxMB ?? 0)}/${esc(appInfo.totalTxMB ?? 0)} MB, Visited domains cached: ${esc(appInfo.visitedDomainsCount ?? 0)}</div>`);
+      }
+      box.innerHTML = parts.length ? parts.join('') : 'No extra site metadata returned for this target.';
+    } catch (e) {
+      box.textContent = 'Metadata lookup error: ' + e.message;
+    }
+  }
+
   async function loadTab() {
     if (!profile) return;
     if (!profile.phoneConnected) {
@@ -2209,6 +2213,7 @@ def render_family_portal_html(nonce: str = "") -> str:
         const topConsumer = appsList.slice().sort((a, b) => Number(b.totalBytes || 0) - Number(a.totalBytes || 0))[0];
         const feedPreview = (brPreview.browsingFeed || []).slice(0, 8);
         const socksPreview = (brPreview.activeRemoteSockets || []).slice(0, 6);
+        lastReqs = feedPreview.slice();
 
         el.innerHTML = `
           ${fgName !== 'None' ? `
@@ -2249,12 +2254,14 @@ def render_family_portal_html(nonce: str = "") -> str:
               </tbody></table></div>
             </div>
             <div class="card">
-              <h2>Network Details &amp; Requests ${hasEp('/api/network/browsing') ? `<button id="jumpReqBtn" type="button" class="sec sm">Live Requests &rarr;</button>` : ''}</h2>
+              <h2>Latest Network Requests ${hasEp('/api/network/browsing') ? `<button id="jumpReqBtn" type="button" class="sec sm">All Requests &rarr;</button>` : ''}</h2>
               <div class="tbl-wrap"><table><tbody>
                 <tr><th>Wi-Fi / Carrier</th><td>${esc(wifi.ssid || cell.carrierName || '—')} (${esc(wifi.ipAddress || '—')})</td></tr>
                 <tr><th>Signal / Link</th><td>${esc(wifi.rssiDbm != null ? wifi.rssiDbm + ' dBm' : '—')} / ${esc(wifi.linkSpeedMbps ?? '—')} Mbps</td></tr>
-                <tr><th>Private DNS</th><td>${esc(mod.privateDnsMode || 'Default')}</td></tr>
-                <tr><th>Active Feed / Sockets</th><td>${feedPreview.length} domain events, ${socksPreview.length} sockets</td></tr>
+                ${feedPreview.map((f, idx) => `<tr class="clickable req-row" data-reqidx="${idx}">
+                  <td><div class="app-cell">${appIconHtml(f.appName, f.packageName)}<div><strong>${esc(f.appName || f.packageName)}</strong><div class="sub">${esc(f.formattedTime || '')} · ${esc(f.source || 'DNS')}</div></div></div></td>
+                  <td class="mono">${esc(f.domainOrUrl || f.domain || '—')}</td>
+                </tr>`).join('') || `<tr><td colspan="2" class="sub">Active Feed / Sockets: ${feedPreview.length} events, ${socksPreview.length} sockets</td></tr>`}
               </tbody></table></div>
             </div>
           </div>`;
@@ -2318,6 +2325,7 @@ def render_family_portal_html(nonce: str = "") -> str:
         const sockets = (br.activeRemoteSockets || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
         const topQ = (ana.topQueriedDomains || ana.topDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
         const topB = (ana.topBlockedDomains || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
+        lastReqs = [...feed, ...sockets];
         el.innerHTML = `
           ${!br.isVpnDnsMonitorActive ? '<div class="info-note">Device DNS Monitor is currently <strong>Standby</strong>. Start the Network Monitor VPN in KaVach to capture every DNS query &amp; domain request across all apps in real time.</div>' : ''}
           ${hasEp('/api/network/moderation/inspect-site') ? `
@@ -2338,12 +2346,12 @@ def render_family_portal_html(nonce: str = "") -> str:
             </table></div>
           </div>` : ''}
           <div class="card">
-            <h2>Live App &amp; DNS Network Requests (${feed.length})</h2>
+            <h2>Live App &amp; DNS Network Requests (${feed.length}) <span class="sub">Tap any row for request details</span></h2>
             <div class="sub" style="margin-bottom:8px">Foreground: ${esc(br.foregroundAppName || 'None')} ${br.foregroundActiveUrl ? ' — ' + esc(br.foregroundActiveUrl) : ''}</div>
             <div class="tbl-wrap"><table>
               <thead><tr><th>Time</th><th>App</th><th>Domain / URL</th><th>Source</th><th>Action</th></tr></thead>
               <tbody>
-                ${feed.map((f) => `<tr>
+                ${feed.map((f, idx) => `<tr class="clickable req-row" data-reqidx="${idx}">
                   <td>${esc(f.formattedTime || f.time || '—')}</td>
                   <td><div class="app-cell">${appIconHtml(f.appName, f.packageName)}<span>${esc(f.appName || f.packageName || '—')}</span></div></td>
                   <td class="mono">${esc(f.domainOrUrl || f.domain || f.host || f.url || f.remoteIp || '—')}</td>
@@ -2358,7 +2366,7 @@ def render_family_portal_html(nonce: str = "") -> str:
             <div class="tbl-wrap"><table>
               <thead><tr><th>App</th><th>Protocol</th><th>Destination</th><th>Service / State</th></tr></thead>
               <tbody>
-                ${sockets.map((s) => `<tr>
+                ${sockets.map((s, idx) => `<tr class="clickable req-row" data-reqidx="${feed.length + idx}">
                   <td><div class="app-cell">${appIconHtml(s.appName, s.packageName)}<span>${esc(s.appName || s.packageName || '—')}</span></div></td>
                   <td>${esc(s.protocol || 'TCP')}</td>
                   <td class="mono">${esc(s.resolvedDomain || s.remoteEndpoint || `${s.remoteIp || ''}:${s.remotePort || ''}`)}</td>
@@ -2396,21 +2404,28 @@ def render_family_portal_html(nonce: str = "") -> str:
         const logs = (logsRes.logs || logsRes.events || []).filter((x) => !q || JSON.stringify(x).toLowerCase().includes(q));
         const domains = (rulesRes.domains || []).filter((x) => !q || String(x).toLowerCase().includes(q));
         const cats = catsRes.categories || [];
+        lastReqs = logs.slice();
         el.innerHTML = `
           <div class="card">
             <h2>DNS Filter Categories</h2>
             <div class="row">${cats.map((c) => `<span class="badge ${c.enabled ? 'ok' : ''}">${esc(c.category)}: ${c.enabled ? 'ON' : 'OFF'} (${esc(c.domainCount || 0)})</span>`).join('') || '<span class="sub">Unavailable</span>'}</div>
           </div>
           <div class="card">
-            <h2>Recent Moderation &amp; Traffic Logs (${logs.length})</h2>
+            <h2>Recent Moderation &amp; Traffic Logs (${logs.length}) <span class="sub">Tap any row for details</span></h2>
             <div class="tbl-wrap"><table>
-              <thead><tr><th>Time</th><th>Target</th><th>Result / Details</th></tr></thead>
+              <thead><tr><th>Time</th><th>App</th><th>Target</th><th>Result / Reason</th></tr></thead>
               <tbody>
-                ${logs.map((l) => `<tr>
-                  <td>${esc(l.formattedTime || l.time || '—')}</td>
-                  <td class="mono">${esc(l.domain || l.target || l.host || '—')}</td>
-                  <td>${esc(l.action || l.reason || l.details || 'LOG')}</td>
-                </tr>`).join('') || '<tr><td colspan="3" class="sub">No moderation logs recorded yet.</td></tr>'}
+                ${logs.map((l, idx) => {
+                  const tStr = l.formattedTime || l.time || (l.timestamp ? new Date(Number(l.timestamp)).toLocaleTimeString() : '—');
+                  const pkg = l.packageName || '';
+                  const appN = l.appName || pkg || 'System';
+                  return `<tr class="clickable req-row" data-reqidx="${idx}">
+                    <td>${esc(tStr)}</td>
+                    <td><div class="app-cell">${appIconHtml(appN, pkg)}<span>${esc(appN)}</span></div></td>
+                    <td class="mono">${esc(l.domain || l.target || l.host || '—')}</td>
+                    <td>${esc(l.action || 'LOG')} ${l.reason ? `(${esc(l.reason)})` : ''}</td>
+                  </tr>`;
+                }).join('') || '<tr><td colspan="4" class="sub">No moderation logs recorded yet.</td></tr>'}
               </tbody>
             </table></div>
           </div>
@@ -2591,6 +2606,11 @@ def render_family_portal_html(nonce: str = "") -> str:
     if (filterBtn) {
       appFilterMode = filterBtn.getAttribute('data-appfilter') || 'user';
       return loadTab();
+    }
+    const reqRow = ev.target.closest('.req-row');
+    if (reqRow) {
+      const idx = Number(reqRow.getAttribute('data-reqidx'));
+      return inspectRequest(lastReqs[idx]);
     }
     const appRow = ev.target.closest('.app-row');
     if (appRow) return inspectApp(appRow.getAttribute('data-pkg'));
