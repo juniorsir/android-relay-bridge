@@ -25,6 +25,33 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 # Scopes, Endpoints & Presets
 # -----------------------------------------------------------------------------
 
+# Read-only endpoints where query parameters may legitimately be sent via POST
+READ_ONLY_POST_ALLOWED: Set[str] = {
+    "/api/network/app/inspect",
+    "/api/network/app",
+    "/api/network/apps",
+    "/api/network/per-app",
+    "/api/network/browsing",
+    "/api/network/connections",
+    "/api/network/moderation/inspect-site",
+    "/api/network/inspect-site",
+    "/api/network/moderation/logs",
+    "/api/network/moderation/analytics",
+    "/api/network/diag/ping",
+    "/api/network/diag/dns",
+    "/api/network/diag/port",
+    "/api/apps/usage",
+    "/api/apps/usage/stats",
+    "/api/apps/guard/info",
+    "/api/apps/info",
+    "/api/ui/tree",
+}
+
+MAX_PASSCODE_FAILURES = 5
+PASSCODE_LOCKOUT_SEC = 900.0
+_DUMMY_SALT = "0" * 32
+_DUMMY_HASH = "0" * 64
+
 # Mutating endpoints blocked unconditionally whenever user.read_only is True,
 # even if custom allowed_endpoints are edited manually.
 MUTATING_ENDPOINTS: Set[str] = {
@@ -489,6 +516,10 @@ class FamilyUserManager:
             tmp_path = f"{self.store_path}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
             os.replace(tmp_path, self.store_path)
         except Exception:
             pass
@@ -554,25 +585,54 @@ class FamilyUserManager:
         return hmac.compare_digest(cand_hash.encode("utf-8"), expected_hash.encode("utf-8"))
 
     def authenticate_member_credentials(self, name: str, passcode: str) -> Tuple[Optional[Dict[str, Any]], str]:
-        """Authenticates a member by Name + Passcode without user enumeration."""
+        """
+        Authenticates a member by Name + Passcode with timing normalization
+        and per-account brute-force lockout (5 failures -> 15 min lock).
+        """
         clean_name = self._sanitize_name(name).lower()
         clean_pass = str(passcode or "").strip()
         if not clean_name or not clean_pass:
             return None, "invalid"
+
+        now = time.time()
         matched: Optional[Dict[str, Any]] = None
+        name_matched_user: Optional[Dict[str, Any]] = None
+
         for u in list(self.users.values()):
-            u_salt = str(u.get("passcode_salt") or "")
-            u_hash = str(u.get("passcode_hash") or "")
+            u_salt = str(u.get("passcode_salt") or "") or _DUMMY_SALT
+            u_hash = str(u.get("passcode_hash") or "") or _DUMMY_HASH
             name_ok = hmac.compare_digest(clean_name.encode("utf-8"), u["name"].strip().lower().encode("utf-8"))
+            if name_ok:
+                name_matched_user = u
+            # Always perform PBKDF2 work regardless of whether user has passcode to blunt timing leaks
             pass_ok = self._verify_passcode(clean_pass, u_salt, u_hash)
-            if name_ok and pass_ok:
+            if name_ok and pass_ok and u.get("passcode_hash"):
                 matched = u
+
+        if not self.users:
+            self._verify_passcode(clean_pass, _DUMMY_SALT, _DUMMY_HASH)
+
+        # Check lockout on name-matched account before revealing result
+        if name_matched_user is not None:
+            locked_until = float(name_matched_user.get("locked_until") or 0.0)
+            if now < locked_until:
+                return None, "locked"
+
         if matched is None:
+            if name_matched_user is not None:
+                fails = int(name_matched_user.get("auth_failures", 0)) + 1
+                name_matched_user["auth_failures"] = fails
+                if fails >= MAX_PASSCODE_FAILURES:
+                    name_matched_user["locked_until"] = now + PASSCODE_LOCKOUT_SEC
+                    name_matched_user["auth_failures"] = 0
             return None, "invalid"
+
+        matched["auth_failures"] = 0
+        matched["locked_until"] = 0.0
         if not matched.get("enabled", True):
             return None, "disabled"
         exp = matched.get("expires_at")
-        if exp is not None and time.time() > float(exp):
+        if exp is not None and now > float(exp):
             return None, "expired"
         return matched, "ok"
 
@@ -640,7 +700,10 @@ class FamilyUserManager:
         if user.get("read_only", True):
             if norm in MUTATING_ENDPOINTS:
                 return False, f"403 Forbidden: Read-only access — '{norm}' is a restricted control endpoint."
-            if method.upper() not in ("GET", "POST"):
+            upper_method = method.upper()
+            if upper_method == "POST" and norm not in READ_ONLY_POST_ALLOWED:
+                return False, f"403 Forbidden: Read-only access — POST is not allowed on '{norm}' (use GET)."
+            if upper_method not in ("GET", "POST"):
                 return False, f"403 Forbidden: Read-only access — HTTP method {method} is not allowed."
             # Prevent query/payload action overrides on dual-purpose paths
             if isinstance(payload, dict):
@@ -826,7 +889,8 @@ class FamilyUserManager:
         clean = str(token or "").strip()
         if not self.auto_sync_device_token or not clean:
             return
-        if clean != self.device_token and self.device_token_source != "env":
+        # Never silently overwrite an env-pinned or explicit admin-pinned token
+        if clean != self.device_token and self.device_token_source in ("", "auto_sync"):
             self.device_token = clean
             self.device_token_source = "auto_sync"
             self._save_state()
@@ -915,19 +979,24 @@ class FamilyUserManager:
 # HTML Dashboards (Zero external dependencies, strict XSS escaping)
 # -----------------------------------------------------------------------------
 
-DASHBOARD_CSP = (
-    "default-src 'none'; "
-    "style-src 'unsafe-inline'; "
-    "script-src 'unsafe-inline'; "
-    "connect-src 'self' wss: ws:; "
-    "img-src 'self' data:; "
-    "frame-ancestors 'none'"
-)
+def build_html_csp(nonce: str) -> str:
+    """Strict nonced Content-Security-Policy blocking any injected inline scripts."""
+    return (
+        "default-src 'none'; "
+        f"script-src 'nonce-{nonce}'; "
+        "style-src 'unsafe-inline'; "
+        "connect-src 'self' wss: ws:; "
+        "img-src 'self' data:; "
+        "base-uri 'none'; "
+        "form-action 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'"
+    )
 
 
-def render_admin_family_html() -> str:
+def render_admin_family_html(nonce: str = "") -> str:
     """Renders the Owner Admin Family & Scoped Access Manager (/c/{CLI_KEY}/family)."""
-    return """<!DOCTYPE html>
+    html = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1141,7 +1210,7 @@ def render_admin_family_html() -> str:
   </div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 (() => {
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
     '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
@@ -1450,11 +1519,12 @@ def render_admin_family_html() -> str:
 </script>
 </body>
 </html>"""
+    return html.replace("__CSP_NONCE__", nonce)
 
 
-def render_member_login_html() -> str:
+def render_member_login_html(nonce: str = "") -> str:
     """Renders the Member Sign-In UI (/members) supporting Access Key or Name + Passcode."""
-    return """<!DOCTYPE html>
+    html = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1541,7 +1611,7 @@ def render_member_login_html() -> str:
   <div class="note">Access is strictly scoped by the device owner. Only permitted sections will be shown.</div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 (() => {
   let mode = 'creds';
   const tabCreds = document.getElementById('tabCreds');
@@ -1626,14 +1696,15 @@ def render_member_login_html() -> str:
 </script>
 </body>
 </html>"""
+    return html.replace("__CSP_NONCE__", nonce)
 
 
-def render_family_portal_html() -> str:
+def render_family_portal_html(nonce: str = "") -> str:
     """
     Renders the Scoped Family Member Console (/u/{USER_KEY}).
     Fetches /me dynamically so ONLY panels & actions matching granted scopes render.
     """
-    return """<!DOCTYPE html>
+    html = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1830,7 +1901,7 @@ def render_family_portal_html() -> str:
   </div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 (() => {
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
     '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
@@ -2574,3 +2645,4 @@ def render_family_portal_html() -> str:
 </script>
 </body>
 </html>"""
+    return html.replace("__CSP_NONCE__", nonce)

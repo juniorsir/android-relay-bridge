@@ -411,7 +411,11 @@ class TestPrivateRelay(AioHTTPTestCase):
         admin_html = await self.client.get(f"/c/{TEST_CLI_KEY}/family")
         self.assertEqual(admin_html.status, 200)
         self.assertEqual(admin_html.content_type, "text/html")
-        self.assertIn("script-src 'unsafe-inline'", admin_html.headers.get("Content-Security-Policy", ""))
+        csp = admin_html.headers.get("Content-Security-Policy", "")
+        self.assertIn("script-src 'nonce-", csp)
+        self.assertNotIn("script-src 'unsafe-inline'", csp)
+        self.assertEqual(admin_html.headers.get("Cross-Origin-Opener-Policy"), "same-origin")
+        self.assertIn("camera=()", admin_html.headers.get("Permissions-Policy", ""))
 
         # 2. Wrong CLI key cannot access admin family API
         bad_admin = await self.client.get("/c/wrong_cli_key_abcdefghij123456/family/users")
@@ -664,6 +668,67 @@ class TestPrivateRelay(AioHTTPTestCase):
         portal = await self.client.get(ok_data["redirect"])
         self.assertEqual(portal.status, 200)
         self.assertIn("My Access", await portal.text())
+
+    async def test_17_security_csrf_lockout_and_admin_token_pinning(self):
+        """Verify Anti-CSRF origin checks, 5-attempt passcode lockout, method tightening, and admin token pinning."""
+        # 1. Create member with passcode + pin explicit admin device token
+        create_res = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={"name": "LockedUser", "preset": "network_traffic_view", "passcode": "654321"},
+        )
+        self.assertEqual(create_res.status, 201)
+        uk = (await create_res.json())["user"]["key"]
+
+        pin_res = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/device-token",
+            json={"deviceToken": "aura_cli_pinned_admin_token_001", "verify": False},
+        )
+        self.assertEqual(pin_res.status, 200)
+
+        # 2. Cross-origin CSRF rejected with 403
+        csrf1 = await self.client.post(
+            "/members/auth",
+            json={"key": uk},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(csrf1.status, 403)
+        csrf2 = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={"name": "Attacker"},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(csrf2.status, 403)
+        csrf3 = await self.client.post(
+            f"/u/{uk}/api/network/app/inspect",
+            json={"target": "youtube"},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(csrf3.status, 403)
+
+        # 3. Read-only POST rejected on GET-only endpoints
+        ro_post = await self.client.post(f"/u/{uk}/api/network/moderation/status", json={})
+        self.assertEqual(ro_post.status, 403)
+
+        # 4. 5 wrong passcode guesses trigger 429 lockout even for valid passcode afterward
+        for i in range(5):
+            r = await self.client.post("/members/auth", json={"name": "LockedUser", "passcode": f"11111{i}"})
+            self.assertEqual(r.status, 401)
+        locked_attempt = await self.client.post("/members/auth", json={"name": "LockedUser", "passcode": "654321"})
+        self.assertEqual(locked_attempt.status, 429)
+
+        # 5. Auto-sync must NOT overwrite explicit admin-pinned device token
+        fm: relay_server.FamilyUserManager = self.app["family"]
+        fm.maybe_auto_sync_device_token("aura_cli_other_device_token_999")
+        self.assertEqual(fm.device_token, "aura_cli_pinned_admin_token_001")
+        self.assertEqual(fm.device_token_source, "admin")
+
+        # 6. Log redaction hides family keys & aura tokens
+        fmt = relay_server.RedactingLogFormatter("%(message)s")
+        import logging
+        rec = logging.LogRecord("t", logging.INFO, "", 0, f"leak {uk} aura_cli_secret_token_xyz", (), None)
+        out = fmt.format(rec)
+        self.assertNotIn(uk, out)
+        self.assertNotIn("aura_cli_secret_token_xyz", out)
 
 
 def run_tests():

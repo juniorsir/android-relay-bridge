@@ -25,17 +25,19 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 import uuid
 from typing import Optional, Union, Dict, Any, Set, List, Tuple
+from urllib.parse import urlparse
 from aiohttp import web, WSMsgType
 
 from family_portal import (
-    DASHBOARD_CSP,
     FamilyUserManager,
     ROLE_PRESETS,
     SCOPE_DEFINITIONS,
+    build_html_csp,
     normalize_api_endpoint,
     render_admin_family_html,
     render_family_portal_html,
@@ -105,6 +107,10 @@ def init_keys() -> None:
         try:
             with open(PAIRING_REGISTRY_PATH, "w", encoding="utf-8") as f:
                 json.dump({"PHONE_KEY": PHONE_KEY, "CLI_KEY": CLI_KEY}, f, indent=2)
+            try:
+                os.chmod(PAIRING_REGISTRY_PATH, 0o600)
+            except OSError:
+                pass
         except Exception:
             pass
 
@@ -152,6 +158,8 @@ class RedactingLogFormatter(logging.Formatter):
             s = s.replace(PHONE_KEY, "[REDACTED_PHONE_KEY]")
         if CLI_KEY and CLI_KEY in s:
             s = s.replace(CLI_KEY, "[REDACTED_CLI_KEY]")
+        s = re.sub(r"fam_[0-9a-fA-F]{24,}", "[REDACTED_FAMILY_KEY]", s)
+        s = re.sub(r"aura_[a-zA-Z0-9_]{12,}", "[REDACTED_AURA_TOKEN]", s)
         return s
 
 
@@ -197,11 +205,12 @@ class SlidingRateLimiter:
 
 
 class ProbeShield:
-    """Tracks failed authorization probes and bans abusive IPs for 5 minutes."""
+    """Tracks failed authorization probes, auth throttling, and bans abusive IPs."""
     def __init__(self):
         self.failures: Dict[str, List[float]] = {}
         self.banned_ips: Dict[str, float] = {}
         self.health_limiters: Dict[str, SlidingRateLimiter] = {}
+        self.auth_limiters: Dict[str, SlidingRateLimiter] = {}
 
     def is_banned(self, ip: str) -> bool:
         if ip == "unknown":
@@ -221,8 +230,12 @@ class ProbeShield:
         cutoff = now - 60.0
         history = [t for t in self.failures.get(ip, []) if t > cutoff]
         history.append(now)
+        if len(self.failures) > 4096:
+            self.failures.clear()
         self.failures[ip] = history
         if len(history) >= PROBE_BAN_THRESHOLD:
+            if len(self.banned_ips) > 4096:
+                self.banned_ips.clear()
             self.banned_ips[ip] = now + PROBE_BAN_DURATION
             self.failures.pop(ip, None)
             logger.warning("IP %s blocked for 5 minutes due to excessive failed probes", sanitize_log_string(ip))
@@ -230,8 +243,18 @@ class ProbeShield:
     def check_health_rate(self, ip: str) -> bool:
         now = time.time()
         if ip not in self.health_limiters:
+            if len(self.health_limiters) > 1000:
+                self.health_limiters.clear()
             self.health_limiters[ip] = SlidingRateLimiter(limit=30, window=1.0)
         return self.health_limiters[ip].allow(now)
+
+    def check_auth_rate(self, ip: str) -> bool:
+        now = time.time()
+        if ip not in self.auth_limiters:
+            if len(self.auth_limiters) > 1000:
+                self.auth_limiters.clear()
+            self.auth_limiters[ip] = SlidingRateLimiter(limit=8, window=60.0)
+        return self.auth_limiters[ip].allow(now)
 
     def cleanup(self, now: float) -> None:
         cutoff = now - 60.0
@@ -244,6 +267,8 @@ class ProbeShield:
                 self.banned_ips.pop(ip, None)
         if len(self.health_limiters) > 500:
             self.health_limiters.clear()
+        if len(self.auth_limiters) > 500:
+            self.auth_limiters.clear()
 
 
 # -----------------------------------------------------------------------------
@@ -459,6 +484,9 @@ async def single_owner_middleware(request: web.Request, handler) -> web.StreamRe
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Server"] = "Relay"
 
     return response
@@ -1009,6 +1037,29 @@ async def handle_cli_http(request: web.Request) -> web.Response:
 # -----------------------------------------------------------------------------
 # Owner Admin Family Management (/c/{CLI_KEY}/family...)
 # -----------------------------------------------------------------------------
+def _check_same_origin(request: web.Request) -> Optional[web.Response]:
+    """Blocks cross-site browser CSRF requests while allowing non-browser CLI callers."""
+    sfs = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if sfs == "cross-site":
+        return web.json_response({"success": False, "error": "403 Forbidden: Cross-site request blocked"}, status=403)
+    req_host = request.headers.get("X-Forwarded-Host", request.host or "").split(",")[0].strip().lower()
+    origin = request.headers.get("Origin", "").strip()
+    if origin and origin != "null":
+        orig_host = (urlparse(origin).netloc or "").lower()
+        if orig_host and req_host and orig_host != req_host:
+            return web.json_response({"success": False, "error": "403 Forbidden: Cross-origin request blocked"}, status=403)
+    return None
+
+
+def _html_response(renderer) -> web.Response:
+    nonce = secrets.token_urlsafe(16)
+    return web.Response(
+        text=renderer(nonce),
+        content_type="text/html",
+        headers={"Content-Security-Policy": build_html_csp(nonce)},
+    )
+
+
 def _verify_admin_key(request: web.Request) -> Optional[web.Response]:
     key = request.match_info.get("key", "").strip() or _extract_bearer_or_query_token(request)
     shield: ProbeShield = request.app["shield"]
@@ -1016,6 +1067,10 @@ def _verify_admin_key(request: web.Request) -> Optional[web.Response]:
     if not check_cli_key(key):
         shield.record_failure(ip)
         return web.Response(status=401, text="Unauthorized: Invalid CLI Key")
+    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+        csrf_err = _check_same_origin(request)
+        if csrf_err is not None:
+            return csrf_err
     return None
 
 
@@ -1037,11 +1092,7 @@ async def handle_family_admin_page(request: web.Request) -> web.Response:
             "deviceToken": family_mgr.device_token_status(),
             "users": [family_mgr.serialize_user_for_admin(u, base) for u in family_mgr.users.values()],
         })
-    return web.Response(
-        text=render_admin_family_html(),
-        content_type="text/html",
-        headers={"Content-Security-Policy": DASHBOARD_CSP},
-    )
+    return _html_response(render_admin_family_html)
 
 
 async def handle_family_scopes(request: web.Request) -> web.Response:
@@ -1202,26 +1253,23 @@ def _auth_family_request(request: web.Request) -> Tuple[Optional[Dict[str, Any]]
 async def handle_root_browser_portal(request: web.Request) -> web.Response:
     accept = request.headers.get("Accept", "").lower()
     if "text/html" in accept:
-        return web.Response(
-            text=render_member_login_html(),
-            content_type="text/html",
-            headers={"Content-Security-Policy": DASHBOARD_CSP},
-        )
+        return _html_response(render_member_login_html)
     return web.Response(status=404, text="404: Not Found")
 
 
 async def handle_member_login_page(request: web.Request) -> web.Response:
-    return web.Response(
-        text=render_member_login_html(),
-        content_type="text/html",
-        headers={"Content-Security-Policy": DASHBOARD_CSP},
-    )
+    return _html_response(render_member_login_html)
 
 
 async def handle_member_login_auth(request: web.Request) -> web.Response:
+    csrf_err = _check_same_origin(request)
+    if csrf_err is not None:
+        return csrf_err
     shield: ProbeShield = request.app["shield"]
     family_mgr: FamilyUserManager = request.app["family"]
     ip = get_client_ip(request)
+    if not shield.check_auth_rate(ip):
+        return web.json_response({"success": False, "error": "Too many sign-in attempts. Please wait a minute."}, status=429)
     body = await _parse_request_payload(request)
 
     raw_key = str(body.get("key") or body.get("userKey") or "").strip()
@@ -1232,6 +1280,9 @@ async def handle_member_login_auth(request: web.Request) -> web.Response:
         passcode = str(body.get("passcode") or "").strip()
         user, reason = family_mgr.authenticate_member_credentials(name, passcode)
 
+    if reason == "locked":
+        shield.record_failure(ip)
+        return web.json_response({"success": False, "error": "Account temporarily locked due to repeated failed attempts."}, status=429)
     if reason == "disabled":
         return web.json_response({"success": False, "error": "Access disabled by device owner"}, status=403)
     if reason == "expired":
@@ -1258,11 +1309,7 @@ async def handle_family_portal_page(request: web.Request) -> web.StreamResponse:
         family_mgr: FamilyUserManager = request.app["family"]
         phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
         return web.json_response(family_mgr.serialize_user_for_member(user, phone_online))
-    return web.Response(
-        text=render_family_portal_html(),
-        content_type="text/html",
-        headers={"Content-Security-Policy": DASHBOARD_CSP},
-    )
+    return _html_response(render_family_portal_html)
 
 
 async def handle_family_me(request: web.Request) -> web.Response:
@@ -1282,6 +1329,10 @@ async def handle_family_http(request: web.Request) -> web.Response:
     user, err = _auth_family_request(request)
     if err is not None or user is None:
         return err  # type: ignore[return-value]
+    if request.method in ("POST", "PATCH", "PUT", "DELETE"):
+        csrf_err = _check_same_origin(request)
+        if csrf_err is not None:
+            return csrf_err
 
     # Traversal guard matches /c/{CLI_KEY}/api/ (inspect raw_path too)
     low_path = f"{request.raw_path} {request.path}".lower()
