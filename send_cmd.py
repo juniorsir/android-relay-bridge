@@ -270,12 +270,9 @@ async def _ws_rpc_async(endpoint, payload=None):
     else:
         return None
 
-    ws_targets = []
-    if WS_SERVER_URL:
+    ws_targets = [LOCAL_WS_URL, "ws://127.0.0.1:8080/ws"]
+    if WS_SERVER_URL and WS_SERVER_URL not in ws_targets:
         ws_targets.append(WS_SERVER_URL)
-    for local_target in [LOCAL_WS_URL, "ws://127.0.0.1:8080/ws"]:
-        if local_target not in ws_targets:
-            ws_targets.append(local_target)
 
     base_timeout = 18.0 if (endpoint in ["/api/shell/exec", "/api/screen/capture"] or "/uninstall" in endpoint or "/snap" in endpoint or "/apk/" in endpoint) else 4.5
     for ws_url in ws_targets:
@@ -295,8 +292,8 @@ async def _ws_rpc_async(endpoint, payload=None):
                     raw = await asyncio.wait_for(ws.recv(), timeout=rem)
                     resp = json.loads(raw)
                     rtype = resp.get("type", "")
-                    resp_rids = [resp.get("requestId"), resp.get("reqId"), resp.get("id")]
-                    if rtype in expected and (not req_id or req_id in resp_rids):
+                    resp_rid = resp.get("requestId") or resp.get("reqId")
+                    if rtype in expected and (not resp_rid or resp_rid == req_id):
                         if rtype == "AUTH_REQUIRED":
                             resp["error"] = "UNAUTHORIZED_DEVICE"
                         return resp
@@ -336,39 +333,9 @@ def http_get(path_and_query):
         for k, v in urllib.parse.parse_qsl(parts[1]):
             query_payload[k] = v
 
-    last_error = None
-    is_remote_http = bool(HTTP_SERVER_URL and not HTTP_SERVER_URL.startswith(("http://127.", "http://localhost")))
-
-    # 1. Try remote HTTP tunnel first if configured for remote bridge (fast ~150ms round-trip)
-    if is_remote_http:
-        remote_url = f"{HTTP_SERVER_URL}{path_and_query}"
-        try:
-            req = urllib.request.Request(remote_url, headers=get_http_headers())
-            with urllib.request.urlopen(req, timeout=25.0) as resp:
-                data = resp.read().decode("utf-8")
-                parsed = json.loads(data)
-                if isinstance(parsed, dict) and not parsed.get("success", False) and not parsed.get("error"):
-                    parsed["error"] = normalize_api_error(parsed, resp.status, resp.reason)
-                return parsed
-        except urllib.error.HTTPError as e:
-            try:
-                err_data = e.read().decode("utf-8")
-                parsed = json.loads(err_data)
-                if check_unauthorized_response(parsed):
-                    return parsed
-                if isinstance(parsed, dict):
-                    if not parsed.get("error"):
-                        parsed["error"] = normalize_api_error(parsed, e.code, e.reason)
-                    return parsed
-            except Exception:
-                pass
-        except Exception as e:
-            err_str = str(e)
-            if not last_error or ("No address associated with hostname" not in err_str and "Name or service not known" not in err_str):
-                last_error = err_str
-
-    # 2. Try local loopback HTTP server on port 8080 (fast 1.5s check)
+    # 1. Try local loopback HTTP server on port 8080 first (fast 1.5s check)
     local_url = f"{LOCAL_HTTP_URL}{path_and_query}"
+    last_error = None
     try:
         req = urllib.request.Request(local_url, headers=get_http_headers())
         with urllib.request.urlopen(req, timeout=1.5) as resp:
@@ -393,14 +360,14 @@ def http_get(path_and_query):
     except Exception as e:
         last_error = str(e)
 
-    # 3. Try WebSocket RPC via ws_relay.py (ws://127.0.0.1:8000/ws or Cloudflare WSS)
+    # 2. Try WebSocket RPC via ws_relay.py (ws://127.0.0.1:8000/ws or Cloudflare WSS)
     ws_res = ws_rpc_fallback(endpoint, query_payload)
     if isinstance(ws_res, dict):
         check_unauthorized_response(ws_res)
         return ws_res
 
-    # 4. Fallback to remote HTTP URL if not already tried above
-    if not is_remote_http and HTTP_SERVER_URL and HTTP_SERVER_URL != LOCAL_HTTP_URL:
+    # 3. Fallback to remote HTTP URL if distinct from LOCAL_HTTP_URL
+    if HTTP_SERVER_URL and HTTP_SERVER_URL != LOCAL_HTTP_URL:
         remote_url = f"{HTTP_SERVER_URL}{path_and_query}"
         try:
             req = urllib.request.Request(remote_url, headers=get_http_headers())
@@ -437,38 +404,8 @@ def http_post(endpoint, payload):
 
     timeout_sec = 18.0 if ("/shell" in endpoint or "/screen" in endpoint or "/fs/" in endpoint or "/uninstall" in endpoint or "/snap" in endpoint or "/apk/" in endpoint) else 2.5
     last_error = None
-    is_remote_http = bool(HTTP_SERVER_URL and not HTTP_SERVER_URL.startswith(("http://127.", "http://localhost")))
 
-    # 1. Try remote HTTP tunnel first if configured for remote bridge (fast ~150ms round-trip)
-    if is_remote_http:
-        remote_url = f"{HTTP_SERVER_URL}{endpoint}"
-        try:
-            req = urllib.request.Request(remote_url, data=data_bytes, headers=headers)
-            with urllib.request.urlopen(req, timeout=max(timeout_sec, 25.0)) as resp:
-                data = resp.read().decode("utf-8")
-                parsed = json.loads(data)
-                if isinstance(parsed, dict) and not parsed.get("success", False) and not parsed.get("error"):
-                    parsed["error"] = normalize_api_error(parsed, resp.status, resp.reason)
-                return parsed
-        except urllib.error.HTTPError as e:
-            try:
-                err_data = e.read().decode("utf-8")
-                parsed = json.loads(err_data)
-                if endpoint not in ["/api/auth/login", "/api/auth/poll"]:
-                    if check_unauthorized_response(parsed):
-                        return parsed
-                if isinstance(parsed, dict):
-                    if not parsed.get("error"):
-                        parsed["error"] = normalize_api_error(parsed, e.code, e.reason)
-                    return parsed
-            except Exception:
-                pass
-        except Exception as e:
-            err_str = str(e)
-            if not last_error or ("No address associated with hostname" not in err_str and "Name or service not known" not in err_str):
-                last_error = err_str
-
-    # 2. Try local loopback HTTP server on port 8080
+    # 1. Try local loopback HTTP server on port 8080 first
     local_url = f"{LOCAL_HTTP_URL}{endpoint}"
     try:
         req = urllib.request.Request(local_url, data=data_bytes, headers=headers)
@@ -495,15 +432,15 @@ def http_post(endpoint, payload):
     except Exception as e:
         last_error = str(e)
 
-    # 3. Try WebSocket RPC via ws_relay.py (ws://127.0.0.1:8000/ws or Cloudflare WSS)
+    # 2. Try WebSocket RPC via ws_relay.py (ws://127.0.0.1:8000/ws or Cloudflare WSS)
     ws_res = ws_rpc_fallback(endpoint, payload)
     if isinstance(ws_res, dict):
         if endpoint not in ["/api/auth/login", "/api/auth/poll"]:
             check_unauthorized_response(ws_res)
         return ws_res
 
-    # 4. Fallback to remote HTTP URL if not already tried above
-    if not is_remote_http and HTTP_SERVER_URL and HTTP_SERVER_URL != LOCAL_HTTP_URL:
+    # 3. Fallback to remote HTTP URL if distinct from LOCAL_HTTP_URL
+    if HTTP_SERVER_URL and HTTP_SERVER_URL != LOCAL_HTTP_URL:
         remote_url = f"{HTTP_SERVER_URL}{endpoint}"
         try:
             req = urllib.request.Request(remote_url, data=data_bytes, headers=headers)
@@ -532,38 +469,6 @@ def http_post(endpoint, payload):
                 last_error = err_str
 
     return {"success": False, "error": last_error or "Connection failed to AeroShare bridge (ensure AeroShare is open on phone)"}
-
-
-def execute_relay_health(as_json=False):
-    target = HTTP_SERVER_URL or CLOUDFLARE_TUNNEL_URL
-    if not target:
-        print("[ERROR] No relay target URL configured.")
-        return
-    health_url = f"{target.rstrip('/')}/health"
-    try:
-        req = urllib.request.Request(health_url, headers=get_http_headers())
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            data = resp.read().decode("utf-8")
-            parsed = json.loads(data)
-            if as_json:
-                print(json.dumps(parsed, indent=2))
-                return
-            status = parsed.get("status", "UNKNOWN")
-            phone_conn = parsed.get("phone_connected", False)
-            phone_seen = parsed.get("phone_last_seen_sec", None)
-            uptime = parsed.get("uptime_sec", 0)
-            print("\n" + "=" * 60)
-            print(" 📡 RELAY BRIDGE STATUS")
-            print("=" * 60)
-            print(f" Relay Server URL  : {target}")
-            print(f" Server Status     : {status}")
-            print(f" Phone Connected   : {'✅ YES' if phone_conn else '❌ NO (Phone offline)'}")
-            if phone_seen is not None:
-                print(f" Phone Last Seen   : {phone_seen}s ago")
-            print(f" Relay Uptime      : {uptime}s")
-            print("=" * 60 + "\n")
-    except Exception as e:
-        print(f"[ERROR] Failed to reach relay bridge: {e}")
 
 
 def execute_login(client_name="Termux Bridge", as_json=False):
@@ -610,17 +515,14 @@ def execute_login(client_name="Termux Bridge", as_json=False):
     start_time = time.time()
     poll_payload = {
         "requestId": req_id,
-        "securityDeviceId": sec_dev_id,
-        "deviceId": sec_dev_id
+        "securityDeviceId": sec_dev_id
     }
 
-    consecutive_consumed_errors = 0
     while time.time() - start_time < 90:
-        time.sleep(1.2)
+        time.sleep(1.5)
         print(".", end="", flush=True)
         poll_res = http_post("/api/auth/poll", poll_payload)
         if poll_res.get("success", False):
-            consecutive_consumed_errors = 0
             status = poll_res.get("status", "")
             if status == "APPROVED":
                 token = (poll_res.get("clientToken") or "").strip()
@@ -658,12 +560,10 @@ def execute_login(client_name="Termux Bridge", as_json=False):
                 print("=" * 68 + "\n")
                 return
         elif poll_res.get("error") and "consumed" in str(poll_res.get("error")).lower():
-            consecutive_consumed_errors += 1
-            if consecutive_consumed_errors >= 3:
-                save_stored_token("")
-                AUTH_TOKEN = ""
-                print(f"\n\n[ERROR] {poll_res.get('error')}\n")
-                return
+            save_stored_token("")
+            AUTH_TOKEN = ""
+            print(f"\n\n[ERROR] {poll_res.get('error')}\n")
+            return
 
     save_stored_token("")
     AUTH_TOKEN = ""
@@ -1127,7 +1027,7 @@ def execute_tts(text, pitch=1.0, rate=1.0, as_json=False):
 
 
 def execute_volume(level=None, stream="MEDIA", as_json=False):
-    if level is not None:
+    if level is not None and str(level).strip().lower() not in ["status", "info", "get", "list"]:
         try:
             vol_int = int(level)
             res = http_post("/api/volume", {"stream": stream.upper(), "volume": vol_int})
@@ -1469,7 +1369,7 @@ def execute_camera(subcmd="status", as_json=False):
         print(f"[ERROR] Unknown camera subcommand: '{subcmd}'. Available: status, test, perm, settings")
 
 
-def execute_mic(subcmd="status", duration_sec=3, as_json=False):
+def execute_mic(subcmd="status", duration_sec=3, target_arg=None, as_json=False):
     subcmd = (subcmd or "status").lower()
     if subcmd in ["status", "info", "details"]:
         res = http_get("/api/mic/status")
@@ -2396,6 +2296,134 @@ def execute_network_moderation(subcmd="status", target=None, extra=None, as_json
 
     else:
         print(f"[ERROR] Unknown net-filter subcommand: '{subcmd}'. Available: status, block, unblock, list, logs, category, inspect, dns, export, block-screen, analytics, start, stop")
+
+
+def execute_adult_shield(subcmd="status", target=None, extra=None, as_json=False):
+    subcmd = (subcmd or "status").lower()
+    if subcmd in ["status", "info", "stats"]:
+        res = http_get("/api/adult-shield/status")
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return res
+        stats = res.get("stats", {})
+        vips = res.get("safeSearchVips", {})
+        print("\n" + "=" * 78)
+        print(" 🛡️ MULTI-CHANNEL 18+ ADULT CONTENT SHIELD & ANTI-BYPASS ENGINE")
+        print("=" * 78)
+        print(f" Strict Shield Mode       : {'🟢 ACTIVE (4-CHANNEL ENFORCEMENT)' if res.get('strictModeEnabled', True) else '⚪ PAUSED'}")
+        print(f" 1. Web, Video & AI NSFW  : {'🟢 BLOCKED' if res.get('blockWebAndVideo', True) else '⚪ OFF'} ({stats.get('webVideoBlockedCount', 0)} blocked)")
+        print(f" 2. Reading, Manga & Text : {'🟢 BLOCKED' if res.get('blockReadingAndManga', True) else '⚪ OFF'} ({stats.get('readingMangaBlockedCount', 0)} blocked)")
+        print(f" 3. Adult Search Queries  : {'🟢 BLOCKED (LEETSPEAK DE-OBFUSCATION)' if res.get('blockAdultSearches', True) else '⚪ OFF'} ({stats.get('searchBlockedCount', 0)} blocked)")
+        print(f" 4. Adult Apps, APKs/ZIPs : {'🟢 BLOCKED + LIVE FILEOBSERVER QUARANTINE' if res.get('blockAdultAppsAndApks', True) else '⚪ OFF'} ({stats.get('appApkBlockedCount', 0)} blocked)")
+        print(f" Anti-Bypass VPN Blocker  : {'🟢 ACTIVE' if res.get('blockBypassVpns', True) else '⚪ OFF'} ({stats.get('bypassBlockedCount', 0)} blocked)")
+        print(f" Incognito Tab Blocker    : {'🟢 ACTIVE' if res.get('blockIncognitoTabs', True) else '⚪ OFF'}")
+        print(f" Settings Anti-Tamper     : {'🟢 ACTIVE' if res.get('blockSettingsTampering', True) else '⚪ OFF'}")
+        print(f" Clipboard/Notif Scrubber : {'🟢 ACTIVE' if res.get('blockClipboardAndNotifs', True) else '⚪ OFF'} ({stats.get('clipboardScrubbedCount', 0)} scrubbed)")
+        print(f" SafeSearch VIP + Family  : {'🟢 ENFORCED' if res.get('forceSafeSearchDns', True) else '⚪ OFF'} (Google/YT: {vips.get('googleSearch', '')}, DDG: {vips.get('duckDuckGoSafe', '')})")
+        print(f" Admin PIN / Bio Lock     : {'🔒 LOCKED' if res.get('adminLockEnabled', True) else '🔓 UNLOCKED'} (Quarantined Files: {stats.get('quarantinedFilesCount', 0)})")
+        print("=" * 78)
+        print("Commands:")
+        print("   python send_cmd.py adult-shield status")
+        print("   python send_cmd.py adult-shield [on | off <pin> | unlock <pin>]")
+        print("   python send_cmd.py adult-shield scan                 # Scan & quarantine adult APKs/ZIPs/downloads now")
+        print("   python send_cmd.py adult-shield test <url_or_query>  # Test any site, manga, search query, or APK")
+        print("   python send_cmd.py adult-shield logs                 # View recent violation & kick-back history")
+        print("   python send_cmd.py adult-shield quarantine           # List quarantined files")
+        print("   python send_cmd.py adult-shield set-pin <new_pin> [current_pin]\n")
+        return res
+
+    elif subcmd in ["on", "enable", "strict"]:
+        res = http_post("/api/adult-shield/policy", {
+            "strictModeEnabled": True,
+            "blockWebAndVideo": True,
+            "blockReadingAndManga": True,
+            "blockAdultSearches": True,
+            "blockAdultAppsAndApks": True,
+            "quarantineDownloads": True,
+            "forceSafeSearchDns": True,
+            "blockBypassVpns": True,
+            "blockIncognitoTabs": True,
+            "blockSettingsTampering": True,
+            "blockClipboardAndNotifs": True
+        })
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print("🛡️ Adult Content Shield enabled across all 4 channels + Incognito/Settings Anti-Tamper + SafeSearch VIP.")
+        return res
+
+    elif subcmd in ["unlock", "maintenance"]:
+        pin = (target or "").strip()
+        minutes = int(extra) if (extra and str(extra).isdigit()) else 5
+        res = http_post("/api/adult-shield/unlock", {"pin": pin, "durationMinutes": minutes})
+        if as_json:
+            print(json.dumps(res, indent=2))
+        elif res.get("success"):
+            print(f"🔓 Admin maintenance window unlocked for {res.get('unlockedMinutes', minutes)} minutes.")
+        else:
+            print(f"🔒 [DENIED] {res.get('error', 'Admin PIN required: python send_cmd.py adult-shield unlock <pin> [minutes]')}")
+        return res
+
+    elif subcmd in ["off", "disable"]:
+        pin = (target or extra or "").strip()
+        res = http_post("/api/adult-shield/policy", {"strictModeEnabled": False, "pin": pin})
+        if as_json:
+            print(json.dumps(res, indent=2))
+        elif res.get("success"):
+            print("⚪ Adult Content Shield paused (Admin PIN verified).")
+        else:
+            print(f"🔒 [DENIED] {res.get('error', 'Admin PIN required: python send_cmd.py adult-shield off <pin>')}")
+        return res
+
+    elif subcmd in ["scan", "scan-downloads"]:
+        res = http_post("/api/adult-shield/scan", {})
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"🔍 Scanned {res.get('scannedFilesCount', 0)} files in Downloads -> Quarantined {res.get('newlyQuarantinedCount', 0)} file(s) (Total: {res.get('totalQuarantinedCount', 0)}).")
+        return res
+
+    elif subcmd in ["test", "check"]:
+        q = " ".join([x for x in [target, extra] if x]).strip()
+        res = http_post("/api/adult-shield/test", {"target": q})
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            verdict = "🚫 BLOCKED" if res.get("blocked") else "✅ ALLOWED"
+            print(f"{verdict} [{res.get('channel', 'CLEAN')}] '{q}' -> {res.get('reason', '')}")
+        return res
+
+    elif subcmd in ["logs", "violations", "history"]:
+        res = http_get("/api/adult-shield/logs")
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return res
+        items = res.get("violations", [])
+        print(f"\n🛡️ ADULT CONTENT SHIELD VIOLATIONS ({len(items)} recent / {res.get('totalBlockedEvents', 0)} total):")
+        for v in items[:25]:
+            print(f" • [{v.get('formattedTime', '')}] [{v.get('channel', '')}] {v.get('target', '')} ({v.get('packageName', '')}) -> {v.get('reason', '')}")
+        return res
+
+    elif subcmd in ["quarantine", "quarantined"]:
+        if (target or "").lower() in ["purge", "clear"]:
+            res = http_post("/api/adult-shield/quarantine", {"action": "purge", "pin": (extra or "").strip()})
+        else:
+            res = http_get("/api/adult-shield/quarantine")
+        if as_json:
+            print(json.dumps(res, indent=2))
+            return res
+        for qf in res.get("quarantinedFiles", []):
+            print(f" • [{qf.get('formattedTime', '')}] {qf.get('originalFileName', '')} ({qf.get('fileSizeBytes', 0)} B) -> {qf.get('reason', '')}")
+        return res
+
+    elif subcmd in ["set-pin", "pin"]:
+        res = http_post("/api/adult-shield/pin", {"newPin": (target or "").strip(), "currentPin": (extra or "").strip()})
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print("🔒 Admin PIN updated." if res.get("success") else f"[ERROR] {res.get('error', 'Failed to update PIN')}")
+        return res
+
 
 
 def execute_network_speed(live=False, as_json=False):
@@ -3712,10 +3740,17 @@ SYSTEM HARDWARE TOGGLES:
   python send_cmd.py brightness <0-255>        # Set screen brightness level
   python send_cmd.py media <play|next|prev>    # Control system media playback
 
-GPS & LIVE TELEMETRY:
+GPS, OFFLINE STATE VAULT & 20-DAY TIMELINE:
   python send_cmd.py location                  # Get current device GPS fix & telemetry
   python send_cmd.py location --live [sec]     # Real-time continuous GPS stream (default 1s)
   python send_cmd.py track [sec]               # Live GPS telemetry radar (Ctrl+C to stop)
+  python send_cmd.py vault [status|sync|prune] # Offline vault counts, push pending batch, or prune >20d synced
+  python send_cmd.py timeline [cat] [--since 24h|--days 7|--pending|--search Q]
+                                               # Query stored events (location|app|unlock|notif|dns|power|network)
+  python send_cmd.py gps-path [--since 24h|--days 7|--pending]
+                                               # View stored offline/online GPS movement route & distance
+  python send_cmd.py export-history [json|csv|gpx] [cat] [--out file]
+                                               # Export local timeline & GPS tracks directly to file
 
 DEVICE FILE MANAGER & CLIPBOARD SYNC:
   python send_cmd.py fs-ls [path]              # List directory contents on device
@@ -3764,7 +3799,7 @@ def execute_app_visibility(action="status", as_json=False):
     synthetic = res.get("osSyntheticIconFallback", False)
     fully_hidden = res.get("fullyHidden", hidden and not synthetic)
     adb_cmd = res.get("adbHideCommand", "adb shell settings put global show_hidden_icon_apps_enabled 0")
-    adb_grant = res.get("adbGrantCommand", f"adb shell pm grant {res.get('packageName', 'com.aistudio.aicompanion.bseft')} android.permission.WRITE_SECURE_SETTINGS")
+    adb_grant = res.get("adbGrantCommand", f"adb shell pm grant {res.get('packageName', 'com.kavach')} android.permission.WRITE_SECURE_SETTINGS")
     print("\n" + "=" * 78)
     print(" 🕵️  AEROSHARE LAUNCHER VISIBILITY")
     print("=" * 78)
@@ -3787,6 +3822,281 @@ def execute_app_visibility(action="status", as_json=False):
         print(f" Auto-Hide Grant  : {adb_grant}")
     print(f" Reopen / Unhide  : {res.get('reopenHint')}")
     print("=" * 78 + "\n")
+    return res
+
+
+def _parse_time_window_flags(raw_args):
+    since_hours = None
+    days = None
+    query = ""
+    pending_only = False
+    limit = None
+    out_file = None
+    positional = []
+
+    i = 0
+    while i < len(raw_args):
+        tok = raw_args[i]
+        if tok in ["--json", "--http", "--live", "-l"]:
+            i += 1
+            continue
+        if tok in ["--pending", "--queue", "--offline"]:
+            pending_only = True
+            i += 1
+            continue
+        if tok.startswith("--since="):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val.endswith("d") and val[:-1].replace(".", "", 1).isdigit():
+                days = float(val[:-1])
+            elif val.endswith("h") and val[:-1].replace(".", "", 1).isdigit():
+                since_hours = float(val[:-1])
+            elif val.replace(".", "", 1).isdigit():
+                since_hours = float(val)
+            i += 1
+            continue
+        if tok == "--since" and i + 1 < len(raw_args):
+            val = raw_args[i + 1].strip().lower()
+            if val.endswith("d") and val[:-1].replace(".", "", 1).isdigit():
+                days = float(val[:-1])
+            elif val.endswith("h") and val[:-1].replace(".", "", 1).isdigit():
+                since_hours = float(val[:-1])
+            elif val.replace(".", "", 1).isdigit():
+                since_hours = float(val)
+            i += 2
+            continue
+        if tok.startswith("--days="):
+            val = tok.split("=", 1)[1].strip()
+            if val.replace(".", "", 1).isdigit():
+                days = float(val)
+            i += 1
+            continue
+        if tok == "--days" and i + 1 < len(raw_args):
+            val = raw_args[i + 1].strip()
+            if val.replace(".", "", 1).isdigit():
+                days = float(val)
+            i += 2
+            continue
+        if tok.startswith("--search=") or tok.startswith("--query="):
+            query = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        if tok in ["--search", "--query", "-q"] and i + 1 < len(raw_args):
+            query = raw_args[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--limit="):
+            val = tok.split("=", 1)[1].strip()
+            if val.isdigit():
+                limit = int(val)
+            i += 1
+            continue
+        if tok == "--limit" and i + 1 < len(raw_args):
+            if raw_args[i + 1].isdigit():
+                limit = int(raw_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--out="):
+            out_file = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        if tok in ["--out", "-o"] and i + 1 < len(raw_args):
+            out_file = raw_args[i + 1].strip()
+            i += 2
+            continue
+        if not tok.startswith("--"):
+            positional.append(tok)
+        i += 1
+
+    return {
+        "since_hours": since_hours,
+        "days": days,
+        "query": query,
+        "pending_only": pending_only,
+        "limit": limit,
+        "out_file": out_file,
+        "positional": positional,
+    }
+
+
+def _fmt_ts_ms(ts_ms):
+    if not ts_ms or ts_ms <= 0:
+        return "Never"
+    try:
+        return datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(ts_ms)
+
+
+def execute_vault_status(subcmd="status", clear_synced=False, as_json=False):
+    sub = (subcmd or "status").lower()
+    if sub in ["sync", "push", "flush"]:
+        res = http_post("/api/vault/sync", {})
+    elif sub in ["prune", "clean", "cleanup"]:
+        res = http_post("/api/vault/prune", {"clearSynced": clear_synced})
+    else:
+        res = http_post("/api/vault/status", {})
+
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return res
+    if not res.get("success", False) and not res.get("connected", True) and "pendingCount" not in res:
+        print(f"[ERROR] Vault command failed: {res.get('error', 'unknown error')}")
+        return res
+
+    if sub in ["sync", "push", "flush"]:
+        print("\n" + "=" * 68)
+        print(" 🔄 OFFLINE VAULT BATCH SYNC")
+        print("=" * 68)
+        print(f" Status           : {'✅ SYNCED' if res.get('success') else '⚠️ DEFERRED'}")
+        print(f" Message          : {res.get('message', res.get('error', ''))}")
+        print(f" Batches Pushed   : {res.get('batchesPushed', 0)}")
+        print(f" Synced Breakdown : {res.get('syncedEvents', 0)} events | {res.get('syncedLocations', 0)} GPS pts | {res.get('syncedSnapshots', 0)} snapshots")
+        print(f" Pruned (>20d)    : {res.get('prunedExpiredCount', 0)}")
+        print("=" * 68 + "\n")
+    elif sub in ["prune", "clean", "cleanup"]:
+        print(f"✓ Pruned {res.get('prunedCount', 0)} synced record(s) (retention={res.get('retentionDaysAfterSync', 20)}d after sync; unsynced queue untouched).")
+    else:
+        print("\n" + "=" * 72)
+        print(" 🗄️ OFFLINE TELEMETRY VAULT & 20-DAY RETENTION STATUS")
+        print("=" * 72)
+        print(f" Auto-Monitor     : {'🟢 ACTIVE (Always-On)' if res.get('isMonitoringActive') else '⚪ INACTIVE'}")
+        print(f" Network / Relay  : {'🟢 ONLINE' if res.get('isNetworkOnline') else '🟠 OFFLINE'} | Bridge: {'🟢 LIVE' if res.get('isBridgeConnected') else '🟠 DISCONNECTED'}")
+        print(f" Retention Rule   : {res.get('retentionDaysAfterSync', 20)} days after reconnect sync")
+        print("-" * 72)
+        print(f" Queued (Unsynced): {res.get('totalPendingCount', 0)} total "
+              f"({res.get('pendingEvents', 0)} events | {res.get('pendingLocations', 0)} GPS | {res.get('pendingSnapshots', 0)} snapshots)")
+        print(f" Synced (20d TTL) : {res.get('totalSyncedCount', 0)} total "
+              f"({res.get('syncedEvents', 0)} events | {res.get('syncedLocations', 0)} GPS | {res.get('syncedSnapshots', 0)} snapshots)")
+        print(f" Oldest Pending   : {_fmt_ts_ms(res.get('oldestPendingTimestamp', 0))}")
+        print(f" Last Synced      : {_fmt_ts_ms(res.get('lastSuccessfulSyncAt', 0))}")
+        print(f" Next Auto-Prune  : {_fmt_ts_ms(res.get('earliestExpirationTimestamp', 0))}")
+        print("=" * 72 + "\n")
+    return res
+
+
+def execute_vault_timeline(category="", since_hours=None, days=None, query="", pending_only=False, limit=60, as_json=False):
+    payload = {
+        "category": category or "",
+        "query": query or "",
+        "pendingOnly": bool(pending_only),
+        "limit": limit or 60,
+    }
+    if since_hours is not None:
+        payload["sinceHours"] = since_hours
+    if days is not None:
+        payload["days"] = days
+
+    res = http_post("/api/vault/timeline", payload)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return res
+    if not res.get("success", False):
+        print(f"[ERROR] Failed querying timeline: {res.get('error', 'unknown error')}")
+        return res
+
+    events = res.get("events", [])
+    print("\n" + "=" * 92)
+    print(f" 📜 DEVICE TIMELINE ({res.get('categoryFilter', 'ALL')} | {len(events)} entries | pendingOnly={pending_only})")
+    print("=" * 92)
+    if not events:
+        print("  (No events matched the selected filters)")
+    for ev in events:
+        dt = ev.get("datetime", "")
+        cat = ev.get("category", "")
+        sub = ev.get("subType", "")
+        title = ev.get("title", "")
+        detail = ev.get("detail", "")
+        sync = "SYNCED" if ev.get("syncStatus") == "SYNCED" else "QUEUED"
+        icon = "⛔" if ev.get("severity") == "BLOCKED" else ("📍" if cat == "LOCATION" else ("🔔" if cat == "NOTIFICATION" else ("🔓" if cat == "UNLOCK" else ("📱" if cat == "APP" else ("🌐" if cat == "DNS" else "⚡")))))
+        print(f" [{dt}] {icon} [{cat}/{sub}] ({sync}) {title}")
+        if detail:
+            print(f"    ↳ {detail[:160]}")
+    print("=" * 92 + "\n")
+    return res
+
+
+def execute_vault_location(since_hours=None, days=None, pending_only=False, limit=250, as_json=False):
+    payload = {
+        "pendingOnly": bool(pending_only),
+        "limit": limit or 250,
+    }
+    if since_hours is not None:
+        payload["sinceHours"] = since_hours
+    if days is not None:
+        payload["days"] = days
+
+    res = http_post("/api/vault/location", payload)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return res
+    if not res.get("success", False):
+        print(f"[ERROR] Failed querying GPS path: {res.get('error', 'unknown error')}")
+        return res
+
+    pts = res.get("waypoints", [])
+    print("\n" + "=" * 92)
+    print(" 🗺️ STORED GPS MOVEMENT PATH & WAYPOINTS")
+    print("=" * 92)
+    print(f" Waypoints        : {res.get('waypointCount', len(pts))}")
+    print(f" Total Distance   : {res.get('totalDistanceKm', 0.0):.3f} km ({res.get('totalDistanceMeters', 0.0):.1f} m)")
+    print(f" Max Speed        : {res.get('maxSpeedKmh', 0.0):.1f} km/h")
+    print(f" Window Span      : {res.get('durationSeconds', 0)}s")
+    print("-" * 92)
+    for idx, pt in enumerate(pts[-40:], start=max(1, len(pts) - 39)):
+        sync = "SYNCED" if pt.get("syncStatus") == "SYNCED" else "QUEUED"
+        print(f" #{idx:<3} {pt.get('datetime')} | {pt.get('latitude'):.6f}, {pt.get('longitude'):.6f} "
+              f"(±{pt.get('accuracyMeters', 0):.0f}m, {pt.get('speedKmh', 0):.1f} km/h, +{pt.get('distanceFromPrevMeters', 0):.0f}m) "
+              f"[{pt.get('networkTransport')} | {pt.get('batteryPercent')}% | {sync}]")
+    if pts:
+        last_pt = pts[-1]
+        print("-" * 92)
+        print(f" Latest Maps Link : {last_pt.get('mapsUrl', '')}")
+    print("=" * 92 + "\n")
+    return res
+
+
+def execute_vault_export(fmt="json", category="", since_hours=None, days=None, out_file=None, as_json=False):
+    clean_fmt = (fmt or "json").lower()
+    if clean_fmt not in ["json", "csv", "gpx"]:
+        clean_fmt = "json"
+    payload = {
+        "format": clean_fmt,
+        "category": category or "",
+    }
+    if since_hours is not None:
+        payload["sinceHours"] = since_hours
+    if days is not None:
+        payload["days"] = days
+
+    res = http_post("/api/vault/export", payload)
+    if not res.get("success", False):
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[ERROR] Export failed: {res.get('error', 'unknown error')}")
+        return res
+
+    content = res.get("content", "")
+    local_name = out_file or res.get("fileName") or f"aeroshare_export.{clean_fmt}"
+    saved_local = ""
+    if content:
+        try:
+            with open(local_name, "w", encoding="utf-8") as f:
+                f.write(content)
+            saved_local = os.path.abspath(local_name)
+        except Exception as e:
+            saved_local = f"(write failed: {e})"
+
+    if as_json:
+        out_res = dict(res)
+        out_res["localSavedPath"] = saved_local
+        print(json.dumps(out_res, indent=2))
+    else:
+        print(f"✓ Exported {res.get('exportedEventsCount', 0)} events & {res.get('exportedLocationsCount', 0)} GPS waypoints ({clean_fmt.upper()})")
+        if saved_local:
+            print(f"  Saved locally : {saved_local}")
+        if res.get("filePath"):
+            print(f"  Saved on phone: {res.get('filePath')}")
     return res
 
 
@@ -3958,11 +4268,6 @@ async def main():
     if cmd in ["login", "auth", "pair"]:
         cname = args[1] if len(args) > 1 else "Termux-Workstation"
         execute_login(cname, as_json=as_json)
-        return
-
-    # Relay Health Check (unauthenticated endpoint check)
-    if cmd in ["health", "relay-health", "ping"]:
-        execute_relay_health(as_json=as_json)
         return
 
     # ZERO-TRUST ACCESS GATE: Termux MUST be authenticated before executing ANY command
@@ -4215,6 +4520,56 @@ async def main():
             execute_location(as_json=as_json)
         return
 
+    # Offline Telemetry Vault, Timeline Queries, GPS Path & Exports
+    if cmd in ["vault", "history-vault", "state-vault", "vault-status"]:
+        sub = args[1].lower() if len(args) > 1 else "status"
+        clear_synced = "--clear-synced" in raw_args
+        execute_vault_status(sub, clear_synced=clear_synced, as_json=as_json)
+        return
+
+    if cmd in ["sync-history", "sync-vault", "push-history"]:
+        execute_vault_status("sync", as_json=as_json)
+        return
+
+    if cmd in ["timeline", "device-history", "state-history", "history-timeline"]:
+        parsed = _parse_time_window_flags(raw_args[1:])
+        cat = parsed["positional"][0] if parsed["positional"] else ""
+        execute_vault_timeline(
+            category=cat,
+            since_hours=parsed["since_hours"],
+            days=parsed["days"],
+            query=parsed["query"],
+            pending_only=parsed["pending_only"],
+            limit=parsed["limit"] or 60,
+            as_json=as_json,
+        )
+        return
+
+    if cmd in ["gps-path", "location-path", "location-history", "paths", "gps-history"]:
+        parsed = _parse_time_window_flags(raw_args[1:])
+        execute_vault_location(
+            since_hours=parsed["since_hours"],
+            days=parsed["days"],
+            pending_only=parsed["pending_only"],
+            limit=parsed["limit"] or 250,
+            as_json=as_json,
+        )
+        return
+
+    if cmd in ["export-history", "vault-export", "timeline-export"]:
+        parsed = _parse_time_window_flags(raw_args[1:])
+        fmt = parsed["positional"][0] if parsed["positional"] else "json"
+        cat = parsed["positional"][1] if len(parsed["positional"]) > 1 else ""
+        execute_vault_export(
+            fmt=fmt,
+            category=cat,
+            since_hours=parsed["since_hours"],
+            days=parsed["days"],
+            out_file=parsed["out_file"],
+            as_json=as_json,
+        )
+        return
+
     if cmd in ["torch", "flash", "flashlight"]:
         if len(args) > 1 and args[1].lower() == "toggle":
             execute_system_toggle("torch", state="toggle", as_json=as_json)
@@ -4345,6 +4700,13 @@ async def main():
         else:
             tgt = " ".join(clean_rest)
             execute_per_app_network("single", target=tgt, live=is_live, as_json=as_json)
+        return
+
+    if cmd in ["adult-shield", "adult-filter", "nsfw-shield", "adult-guard"]:
+        sub = args[1] if len(args) > 1 else "status"
+        tgt = args[2] if len(args) > 2 else None
+        extra = " ".join(args[3:]) if len(args) > 3 else None
+        execute_adult_shield(sub, tgt, extra, as_json=as_json)
         return
 
     if cmd in ["inspect-site", "check-site", "site-info", "site-meta", "scan-site"]:
