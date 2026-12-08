@@ -730,6 +730,79 @@ class TestPrivateRelay(AioHTTPTestCase):
         self.assertNotIn(uk, out)
         self.assertNotIn("aura_cli_secret_token_xyz", out)
 
+    async def test_18_multi_device_channel_isolation(self):
+        """Verify isolated multi-device channels (/d/remot1/... alongside default)."""
+        # 1. Invalid device ID rejected with 400
+        bad_dev = await self.client.get("/d/bad$dev!/health")
+        self.assertEqual(bad_dev.status, 400)
+
+        # 2. Connect both default phone and 'remot1' phone simultaneously without displacement
+        p_def = await self.client.ws_connect(f"/p/{TEST_PHONE_KEY}/ws")
+        await p_def.send_str(json.dumps({"type": "HELLO"}))
+        p_rem = await self.client.ws_connect(f"/d/remot1/p/{TEST_PHONE_KEY}/ws")
+        await p_rem.send_str(json.dumps({"type": "HELLO"}))
+        await asyncio.sleep(0.05)
+
+        h_def = await (await self.client.get("/health")).json()
+        h_rem = await (await self.client.get("/d/remot1/health")).json()
+        self.assertTrue(h_def["phoneConnected"])
+        self.assertTrue(h_rem["phoneConnected"])
+
+        # 3. Responders on each channel remain isolated
+        async def responder(ws, tag):
+            while True:
+                raw = await ws.receive_str()
+                pkt = json.loads(raw)
+                if pkt.get("type") == "HTTP_RPC":
+                    await ws.send_str(json.dumps({
+                        "type": "HTTP_RPC_RESULT",
+                        "requestId": pkt.get("requestId"),
+                        "reqId": pkt.get("reqId"),
+                        "device": tag,
+                        "tokenSeen": pkt.get("token"),
+                        "success": True,
+                    }))
+                    break
+
+        t_def = asyncio.create_task(responder(p_def, "default"))
+        t_rem = asyncio.create_task(responder(p_rem, "remot1"))
+
+        r_rem = await self.client.get(f"/d/remot1/c/{TEST_CLI_KEY}/api/network/status?token=tok_rem_1")
+        self.assertEqual(r_rem.status, 200)
+        self.assertEqual((await r_rem.json())["device"], "remot1")
+
+        r_def = await self.client.get(f"/c/{TEST_CLI_KEY}/api/network/status?token=tok_def_1")
+        self.assertEqual(r_def.status, 200)
+        self.assertEqual((await r_def.json())["device"], "default")
+        await asyncio.gather(t_def, t_rem)
+
+        # 4. Closing default phone leaves remot1 online, and /c/{key}/devices lists both
+        await p_def.close()
+        await asyncio.sleep(0.05)
+        self.assertFalse((await (await self.client.get("/health")).json())["phoneConnected"])
+        self.assertTrue((await (await self.client.get("/d/remot1/health")).json())["phoneConnected"])
+
+        devs_resp = await (await self.client.get(f"/c/{TEST_CLI_KEY}/devices")).json()
+        by_id = {d["deviceId"]: d for d in devs_resp["devices"]}
+        self.assertFalse(by_id["default"]["phoneConnected"])
+        self.assertTrue(by_id["remot1"]["phoneConnected"])
+
+        # 5. Scoped member portal works cleanly on /d/remot1/u/{key} with remot1's auto-synced token
+        cr = await self.client.post(
+            f"/c/{TEST_CLI_KEY}/family/users",
+            json={"name": "RemoteViewer", "preset": "network_traffic_view"},
+        )
+        uk = (await cr.json())["user"]["key"]
+        t_rem2 = asyncio.create_task(responder(p_rem, "remot1_member"))
+        mem_r = await self.client.get(f"/d/remot1/u/{uk}/api/network/status")
+        self.assertEqual(mem_r.status, 200)
+        mem_json = await mem_r.json()
+        self.assertEqual(mem_json["device"], "remot1_member")
+        self.assertEqual(mem_json["tokenSeen"], "tok_rem_1")
+        await t_rem2
+
+        await p_rem.close()
+
 
 def run_tests():
     suite = unittest.TestLoader().loadTestsFromTestCase(TestPrivateRelay)

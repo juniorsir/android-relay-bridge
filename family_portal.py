@@ -428,6 +428,8 @@ class FamilyUserManager:
         self.users: Dict[str, Dict[str, Any]] = {}
         self.device_token: str = os.environ.get("DEVICE_TOKEN", "").strip()
         self.device_token_source: str = "env" if self.device_token else ""
+        self.device_tokens: Dict[str, str] = {"default": self.device_token} if self.device_token else {}
+        self.device_token_sources: Dict[str, str] = {"default": "env"} if self.device_token else {}
         self.auto_sync_device_token: bool = os.environ.get("AUTO_SYNC_DEVICE_TOKEN", "1").strip().lower() not in (
             "0", "false", "no", "off"
         )
@@ -445,6 +447,16 @@ class FamilyUserManager:
                         if tok:
                             self.device_token = tok
                             self.device_token_source = "store"
+                            self.device_tokens["default"] = tok
+                            self.device_token_sources["default"] = "store"
+                    raw_dev_toks = raw.get("device_tokens")
+                    if isinstance(raw_dev_toks, dict):
+                        for did, dtok in raw_dev_toks.items():
+                            clean_did = str(did or "").strip().lower()
+                            clean_dtok = str(dtok or "").strip()
+                            if clean_did and clean_dtok and clean_did not in self.device_tokens:
+                                self.device_tokens[clean_did] = clean_dtok
+                                self.device_token_sources[clean_did] = "store"
                     raw_users = raw.get("users")
                     if isinstance(raw_users, list):
                         for item in raw_users:
@@ -511,6 +523,7 @@ class FamilyUserManager:
                 os.makedirs(parent, exist_ok=True)
             payload = {
                 "device_token": self.device_token,
+                "device_tokens": dict(self.device_tokens),
                 "users": list(self.users.values()),
             }
             tmp_path = f"{self.store_path}.tmp"
@@ -879,34 +892,54 @@ class FamilyUserManager:
         self._save_state()
         return True
 
-    def set_device_token(self, token: str, source: str = "admin") -> None:
+    def set_device_token(self, token: str, source: str = "admin", device_id: str = "default") -> None:
         clean = str(token or "").strip()
-        self.device_token = clean
-        self.device_token_source = source if clean else ""
+        did = str(device_id or "default").strip().lower() or "default"
+        if clean:
+            self.device_tokens[did] = clean
+            self.device_token_sources[did] = source
+        else:
+            self.device_tokens.pop(did, None)
+            self.device_token_sources.pop(did, None)
+        if did == "default":
+            self.device_token = clean
+            self.device_token_source = source if clean else ""
         self._save_state()
 
-    def maybe_auto_sync_device_token(self, token: str) -> None:
+    def maybe_auto_sync_device_token(self, token: str, device_id: str = "default") -> None:
         clean = str(token or "").strip()
         if not self.auto_sync_device_token or not clean:
             return
+        did = str(device_id or "default").strip().lower() or "default"
+        cur_tok = self.device_tokens.get(did, "")
+        cur_src = self.device_token_sources.get(did, "")
         # Never silently overwrite an env-pinned or explicit admin-pinned token
-        if clean != self.device_token and self.device_token_source in ("", "auto_sync"):
-            self.device_token = clean
-            self.device_token_source = "auto_sync"
+        if clean != cur_tok and cur_src in ("", "auto_sync"):
+            self.device_tokens[did] = clean
+            self.device_token_sources[did] = "auto_sync"
+            if did == "default":
+                self.device_token = clean
+                self.device_token_source = "auto_sync"
             self._save_state()
 
-    def resolve_phone_token(self, caller_token: str = "") -> str:
+    def resolve_phone_token(self, caller_token: str = "", device_id: str = "default") -> str:
         clean = str(caller_token or "").strip()
-        return clean or self.device_token
+        if clean:
+            return clean
+        did = str(device_id or "default").strip().lower() or "default"
+        return self.device_tokens.get(did) or self.device_token
 
-    def device_token_status(self) -> Dict[str, Any]:
-        tok = self.device_token
+    def device_token_status(self, device_id: str = "default") -> Dict[str, Any]:
+        did = str(device_id or "default").strip().lower() or "default"
+        tok = self.device_tokens.get(did) or (self.device_token if did == "default" else "")
+        src = self.device_token_sources.get(did) or (self.device_token_source if did == "default" else "")
         masked = f"{tok[:10]}...{tok[-4:]}" if len(tok) > 16 else ("(set)" if tok else "")
         return {
             "configured": bool(tok),
-            "source": self.device_token_source or "none",
+            "source": src or "none",
             "autoSync": self.auto_sync_device_token,
             "masked": masked,
+            "deviceId": did,
         }
 
     def serialize_user_for_admin(self, rec: Dict[str, Any], base_url: str = "") -> Dict[str, Any]:

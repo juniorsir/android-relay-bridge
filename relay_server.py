@@ -67,7 +67,21 @@ CLI_KEY = os.environ.get("CLI_KEY", "").strip()
 PAIRING_REGISTRY_PATH = os.path.expanduser(os.environ.get("PAIRING_REGISTRY_PATH", ".pairing_keys.json"))
 FAMILY_STORE_PATH = os.path.expanduser(os.environ.get("FAMILY_STORE_PATH", ".family_users.json"))
 MAX_FAMILY_SOCKETS = 16
+MAX_DEVICE_CHANNELS = 32
+DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$")
 SERVER_START_TIME = time.time()
+
+
+def sanitize_device_id(raw_device: Optional[str]) -> Optional[str]:
+    """Validates and normalizes a device channel ID (defaulting empty to 'default')."""
+    if raw_device is None:
+        return "default"
+    cleaned = str(raw_device).strip()
+    if not cleaned:
+        return "default"
+    if not DEVICE_ID_RE.match(cleaned):
+        return None
+    return cleaned.lower()
 
 
 def validate_key(name: str, key: str) -> None:
@@ -289,25 +303,41 @@ class PendingRequest:
         self.created_at = time.time()
 
 
-class PrivateRelay:
-    """Manages phone, CLI, and scoped family connections, routing requests and heartbeats."""
-    def __init__(self, shield: ProbeShield):
-        self.shield = shield
+class DeviceChannel:
+    """Isolated relay state for a single logical device channel ('default', 'remot1', etc.)."""
+
+    def __init__(self, device_id: str = "default"):
+        self.device_id = device_id
         self.phone_ws: Optional[web.WebSocketResponse] = None
         self.last_phone_activity: float = 0.0
         self.active_cli_sockets: Set[web.WebSocketResponse] = set()
         self.active_family_sockets: Set[web.WebSocketResponse] = set()
         self.pending_requests: Dict[str, PendingRequest] = {}
-        self.heartbeat_task: Optional[asyncio.Task] = None
-        self.cleanup_task: Optional[asyncio.Task] = None
+
+    def is_phone_online(self) -> bool:
+        return bool(self.phone_ws is not None and not self.phone_ws.closed)
+
+    def cli_count(self) -> int:
+        return len([w for w in self.active_cli_sockets if not w.closed])
+
+    def family_count(self) -> int:
+        return len([w for w in self.active_family_sockets if not w.closed])
+
+    def is_idle(self) -> bool:
+        return (
+            self.device_id != "default"
+            and not self.is_phone_online()
+            and self.cli_count() == 0
+            and self.family_count() == 0
+            and len(self.pending_requests) == 0
+        )
 
     async def register_phone(self, ws: web.WebSocketResponse) -> None:
-        """Registers the sole phone socket, cleanly replacing any stale connection without tearing down CLI queues."""
+        """Registers the channel phone socket, cleanly replacing any stale connection."""
         old_ws = self.phone_ws
         self.phone_ws = ws
-        now = time.time()
-        self.last_phone_activity = now
-        logger.info("Phone connected")
+        self.last_phone_activity = time.time()
+        logger.info("Phone connected [device=%s]", self.device_id)
         if old_ws is not None and old_ws is not ws and not old_ws.closed:
             try:
                 await old_ws.close(code=1000, message=b"Replaced by new phone connection")
@@ -317,25 +347,23 @@ class PrivateRelay:
     def unregister_phone(self, ws: web.WebSocketResponse) -> None:
         if self.phone_ws is ws:
             self.phone_ws = None
-            logger.info("Phone disconnected")
+            logger.info("Phone disconnected [device=%s]", self.device_id)
 
     def register_cli_precheck(self) -> bool:
-        """Allows up to 2 concurrent CLI sockets."""
-        return len([w for w in self.active_cli_sockets if not w.closed]) < 2
+        """Allows up to 2 concurrent CLI sockets per device channel."""
+        return self.cli_count() < 2
 
     def unregister_cli(self, ws: web.WebSocketResponse) -> None:
         self.active_cli_sockets.discard(ws)
-        # Note: Do NOT discard pending requests immediately so responses can still be
-        # delivered if the CLI reconnects mid-poll. Cleanup loop expires them after 60s.
-        logger.info("CLI client disconnected")
+        logger.info("CLI client disconnected [device=%s]", self.device_id)
 
     def register_family_precheck(self) -> bool:
         """Caps concurrent scoped family viewer sockets independently from owner CLI sockets."""
-        return len([w for w in self.active_family_sockets if not w.closed]) < MAX_FAMILY_SOCKETS
+        return self.family_count() < MAX_FAMILY_SOCKETS
 
     def unregister_family(self, ws: web.WebSocketResponse) -> None:
         self.active_family_sockets.discard(ws)
-        logger.info("Family client disconnected")
+        logger.info("Family client disconnected [device=%s]", self.device_id)
 
     def register_request(
         self,
@@ -378,7 +406,6 @@ class PrivateRelay:
                     break
 
         if not entry:
-            # Broadcast unrequested or event packets (telemetry, alerts) to all active CLI sockets
             for cli in list(self.active_cli_sockets):
                 if not cli.closed:
                     try:
@@ -393,7 +420,6 @@ class PrivateRelay:
                 requester.set_result(data)
         elif isinstance(requester, web.WebSocketResponse):
             target_ws = requester if not requester.closed else None
-            # If original CLI socket closed (reconnected mid-poll), route to surviving active CLI socket
             if not target_ws:
                 for cli in list(self.active_cli_sockets):
                     if not cli.closed:
@@ -404,6 +430,122 @@ class PrivateRelay:
                     await target_ws.send_str(raw_text)
                 except Exception:
                     pass
+
+
+class PrivateRelay:
+    """Manages isolated multi-device relay channels ('default', 'remot1', ...), heartbeats, and cleanup."""
+
+    def __init__(self, shield: ProbeShield):
+        self.shield = shield
+        self.channels: Dict[str, DeviceChannel] = {"default": DeviceChannel("default")}
+        self.heartbeat_task: Optional[asyncio.Task] = None
+        self.cleanup_task: Optional[asyncio.Task] = None
+
+    @property
+    def default_channel(self) -> DeviceChannel:
+        return self.channels["default"]
+
+    # Backward-compatible forwarding properties to default channel
+    @property
+    def phone_ws(self) -> Optional[web.WebSocketResponse]:
+        return self.default_channel.phone_ws
+
+    @phone_ws.setter
+    def phone_ws(self, ws: Optional[web.WebSocketResponse]) -> None:
+        self.default_channel.phone_ws = ws
+
+    @property
+    def last_phone_activity(self) -> float:
+        return self.default_channel.last_phone_activity
+
+    @last_phone_activity.setter
+    def last_phone_activity(self, val: float) -> None:
+        self.default_channel.last_phone_activity = val
+
+    @property
+    def active_cli_sockets(self) -> Set[web.WebSocketResponse]:
+        return self.default_channel.active_cli_sockets
+
+    @property
+    def active_family_sockets(self) -> Set[web.WebSocketResponse]:
+        return self.default_channel.active_family_sockets
+
+    @property
+    def pending_requests(self) -> Dict[str, PendingRequest]:
+        return self.default_channel.pending_requests
+
+    def get_channel(self, device_id: str = "default", create: bool = True) -> Optional[DeviceChannel]:
+        did = device_id or "default"
+        ch = self.channels.get(did)
+        if ch is not None or not create:
+            return ch
+        if len(self.channels) >= MAX_DEVICE_CHANNELS:
+            for k in [k for k, v in list(self.channels.items()) if v.is_idle()]:
+                self.channels.pop(k, None)
+                if len(self.channels) < MAX_DEVICE_CHANNELS:
+                    break
+        if len(self.channels) >= MAX_DEVICE_CHANNELS:
+            return None
+        ch = DeviceChannel(did)
+        self.channels[did] = ch
+        return ch
+
+    def list_devices_status(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        items: List[Dict[str, Any]] = []
+        for did, ch in self.channels.items():
+            last_seen = round(now - ch.last_phone_activity, 1) if ch.last_phone_activity > 0 else None
+            items.append({
+                "deviceId": did,
+                "phoneConnected": ch.is_phone_online(),
+                "cliClients": ch.cli_count(),
+                "familyClients": ch.family_count(),
+                "pendingRequests": len(ch.pending_requests),
+                "phoneLastSeenSec": last_seen,
+            })
+        return items
+
+    async def register_phone(self, ws: web.WebSocketResponse, device_id: str = "default") -> None:
+        ch = self.get_channel(device_id, create=True)
+        if ch is not None:
+            await ch.register_phone(ws)
+
+    def unregister_phone(self, ws: web.WebSocketResponse, device_id: str = "default") -> None:
+        ch = self.get_channel(device_id, create=False)
+        if ch is not None:
+            ch.unregister_phone(ws)
+
+    def register_cli_precheck(self, device_id: str = "default") -> bool:
+        ch = self.get_channel(device_id, create=True)
+        return ch.register_cli_precheck() if ch is not None else False
+
+    def unregister_cli(self, ws: web.WebSocketResponse, device_id: str = "default") -> None:
+        ch = self.get_channel(device_id, create=False)
+        if ch is not None:
+            ch.unregister_cli(ws)
+
+    def register_family_precheck(self, device_id: str = "default") -> bool:
+        ch = self.get_channel(device_id, create=True)
+        return ch.register_family_precheck() if ch is not None else False
+
+    def unregister_family(self, ws: web.WebSocketResponse, device_id: str = "default") -> None:
+        ch = self.get_channel(device_id, create=False)
+        if ch is not None:
+            ch.unregister_family(ws)
+
+    def register_request(
+        self,
+        request_id: str,
+        requester: Union[web.WebSocketResponse, asyncio.Future],
+        alt_id: Optional[str] = None
+    ) -> bool:
+        return self.default_channel.register_request(request_id, requester, alt_id=alt_id)
+
+    def pop_pending(self, request_id: Optional[str], alt_id: Optional[str] = None) -> Optional[PendingRequest]:
+        return self.default_channel.pop_pending(request_id, alt_id=alt_id)
+
+    async def deliver_phone_response(self, data: Dict[str, Any], raw_text: str) -> None:
+        await self.default_channel.deliver_phone_response(data, raw_text)
 
     async def start_tasks(self) -> None:
         self.heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -419,48 +561,69 @@ class PrivateRelay:
                     pass
 
     async def _heartbeat_loop(self) -> None:
-        """Sends keepalive every 25s on idle phone_ws so Render proxy doesn't drop connection."""
+        """Sends keepalive every 25s on idle phone sockets so Render proxy doesn't drop connections."""
         while True:
             try:
                 await asyncio.sleep(5.0)
                 now = time.time()
-                if self.phone_ws is not None and not self.phone_ws.closed:
-                    if (now - self.last_phone_activity) >= HEARTBEAT_INTERVAL:
-                        ping_pkt = {
-                            "type": "PING",
-                            "pingId": f"hb_{uuid.uuid4().hex[:6]}",
-                            "sessionId": "relay_hb",
-                            "timestamp": int(now * 1000)
-                        }
-                        try:
-                            await self.phone_ws.send_str(json.dumps(ping_pkt))
-                            self.last_phone_activity = now
-                        except Exception:
-                            pass
+                for ch in list(self.channels.values()):
+                    if ch.is_phone_online() and ch.phone_ws is not None:
+                        if (now - ch.last_phone_activity) >= HEARTBEAT_INTERVAL:
+                            ping_pkt = {
+                                "type": "PING",
+                                "pingId": f"hb_{uuid.uuid4().hex[:6]}",
+                                "sessionId": "relay_hb",
+                                "timestamp": int(now * 1000)
+                            }
+                            try:
+                                await ch.phone_ws.send_str(json.dumps(ping_pkt))
+                                ch.last_phone_activity = now
+                            except Exception:
+                                pass
             except asyncio.CancelledError:
                 break
             except Exception:
                 pass
 
     async def _cleanup_loop(self) -> None:
-        """Cleans up stale requests older than 60s and expired bans."""
+        """Cleans up stale requests older than 60s and expired bans across all channels."""
         while True:
             try:
                 await asyncio.sleep(5.0)
                 now = time.time()
-                stale = [
-                    k for k, v in list(self.pending_requests.items())
-                    if now - v.created_at > REQUEST_TIMEOUT_PENDING
-                ]
-                for k in stale:
-                    entry = self.pending_requests.pop(k, None)
-                    if entry and isinstance(entry.requester, asyncio.Future) and not entry.requester.done():
-                        entry.requester.set_exception(asyncio.TimeoutError("Pending request timed out"))
+                for ch in list(self.channels.values()):
+                    stale = [
+                        k for k, v in list(ch.pending_requests.items())
+                        if now - v.created_at > REQUEST_TIMEOUT_PENDING
+                    ]
+                    for k in stale:
+                        entry = ch.pending_requests.pop(k, None)
+                        if entry and isinstance(entry.requester, asyncio.Future) and not entry.requester.done():
+                            entry.requester.set_exception(asyncio.TimeoutError("Pending request timed out"))
                 self.shield.cleanup(now)
             except asyncio.CancelledError:
                 break
             except Exception:
                 pass
+
+
+def _resolve_channel(
+    request: web.Request,
+    create: bool = True,
+) -> Tuple[Optional[DeviceChannel], Optional[web.Response]]:
+    raw_dev = request.match_info.get("device")
+    if raw_dev is None:
+        raw_dev = request.query.get("device")
+    dev_id = sanitize_device_id(raw_dev)
+    if dev_id is None:
+        return None, web.json_response({"success": False, "error": "Invalid device ID"}, status=400)
+    relay: PrivateRelay = request.app["relay"]
+    ch = relay.get_channel(dev_id, create=create)
+    if ch is None:
+        if not create:
+            return DeviceChannel(dev_id), None
+        return None, web.Response(status=429, text="Too Many Requests: Device channel limit reached")
+    return ch, None
 
 
 # -----------------------------------------------------------------------------
@@ -502,14 +665,14 @@ async def handle_health(request: web.Request) -> web.Response:
     if not shield.check_health_rate(ip):
         return web.Response(status=429, text="Too Many Requests")
 
-    relay: PrivateRelay = request.app["relay"]
-    phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
-    cli_count = len([w for w in relay.active_cli_sockets if not w.closed])
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
 
     return web.json_response({
         "ok": True,
-        "phoneConnected": phone_online,
-        "cliClients": cli_count,
+        "phoneConnected": ch.is_phone_online(),
+        "cliClients": ch.cli_count(),
         "status": "UP"
     }, status=200)
 
@@ -533,28 +696,53 @@ async def handle_cli_health(request: web.Request) -> web.Response:
         shield.record_failure(ip)
         return web.Response(status=401, text="Unauthorized: Invalid CLI Key")
 
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
     relay: PrivateRelay = request.app["relay"]
     now = time.time()
-    phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
-    phone_last_seen = round(now - relay.last_phone_activity, 1) if relay.last_phone_activity > 0 else None
-    cli_count = len([ws for ws in relay.active_cli_sockets if not ws.closed])
+    phone_online = ch.is_phone_online()
+    phone_last_seen = round(now - ch.last_phone_activity, 1) if ch.last_phone_activity > 0 else None
+    cli_count = ch.cli_count()
 
     return web.json_response(
         {
             "ok": True,
             "status": "UP",
             "role": "cli",
+            "deviceId": ch.device_id,
             "phoneConnected": phone_online,
             "phone_connected": phone_online,
             "phone_last_seen_sec": phone_last_seen,
             "cliClients": cli_count,
             "active_cli_count": cli_count,
             "uptime_sec": int(now - SERVER_START_TIME),
-            "pending_requests_count": len(relay.pending_requests),
+            "pending_requests_count": len(ch.pending_requests),
+            "devices": relay.list_devices_status(),
             "timestamp": now,
         },
         status=200
     )
+
+
+async def handle_cli_devices(request: web.Request) -> web.Response:
+    """Authenticated multi-device channel summary & connection URL helper."""
+    err = _verify_admin_key(request)
+    if err is not None:
+        return err
+    relay: PrivateRelay = request.app["relay"]
+    base = _base_origin(request)
+    ws_base = base.replace("https://", "wss://").replace("http://", "ws://") if base else ""
+    return web.json_response({
+        "success": True,
+        "devices": relay.list_devices_status(),
+        "urlPattern": {
+            "phoneWs": f"{ws_base}/d/<deviceId>/p/<PHONE_KEY>/ws" if ws_base else "/d/<deviceId>/p/<PHONE_KEY>/ws",
+            "cliBase": f"{base}/d/<deviceId>/c/<CLI_KEY>" if base else "/d/<deviceId>/c/<CLI_KEY>",
+            "familyPortal": f"{base}/d/<deviceId>/u/<USER_KEY>" if base else "/d/<deviceId>/u/<USER_KEY>",
+        },
+    })
 
 
 async def handle_phone_health(request: web.Request) -> web.Response:
@@ -576,12 +764,17 @@ async def handle_phone_health(request: web.Request) -> web.Response:
         shield.record_failure(ip)
         return web.Response(status=401, text="Unauthorized: Invalid Phone Key")
 
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
     now = time.time()
     return web.json_response(
         {
             "ok": True,
             "status": "UP",
             "role": "phone",
+            "deviceId": ch.device_id,
             "uptime_sec": int(now - SERVER_START_TIME),
             "timestamp": now,
         },
@@ -591,8 +784,8 @@ async def handle_phone_health(request: web.Request) -> web.Response:
 
 async def handle_phone_ws(request: web.Request) -> web.WebSocketResponse:
     """
-    Dedicated Phone-Only WebSocket: /p/{PHONE_KEY}/ws
-    Replaces older stale phone connections cleanly without dropping CLI requests.
+    Dedicated Phone-Only WebSocket: /p/{PHONE_KEY}/ws or /d/{device}/p/{PHONE_KEY}/ws
+    Replaces older stale phone connections on that channel without dropping CLI requests.
     """
     key = request.match_info.get("key", "").strip()
     if not key:
@@ -611,14 +804,17 @@ async def handle_phone_ws(request: web.Request) -> web.WebSocketResponse:
         shield.record_failure(ip)
         return web.Response(status=401, text="Unauthorized: Invalid Phone Key")
 
-    relay: PrivateRelay = request.app["relay"]
+    ch, dev_err = _resolve_channel(request, create=True)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
     ws = web.WebSocketResponse(
         max_msg_size=MAX_PAYLOAD_SIZE,
         heartbeat=HEARTBEAT_INTERVAL,
         autoping=True
     )
     await ws.prepare(request)
-    await relay.register_phone(ws)
+    await ch.register_phone(ws)
 
     msg_limiter = SlidingRateLimiter(limit=WS_MSG_RATE_LIMIT, window=1.0)
     ping_limiter = SlidingRateLimiter(limit=WS_PING_RATE_LIMIT, window=1.0)
@@ -654,7 +850,7 @@ async def handle_phone_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
 
                 msg_type = str(data.get("type", ""))
-                relay.last_phone_activity = now
+                ch.last_phone_activity = now
 
                 # PING / HEARTBEAT -> immediate PONG
                 if msg_type in ("PING", "HEARTBEAT"):
@@ -691,13 +887,13 @@ async def handle_phone_ws(request: web.Request) -> web.WebSocketResponse:
                 )
 
                 if is_response:
-                    await relay.deliver_phone_response(data, msg.data)
+                    await ch.deliver_phone_response(data, msg.data)
                 elif msg_type == "ACCESSIBILITY_SCREEN_UPDATE":
                     # Never broadcast unsolicited screen updates
                     pass
                 else:
-                    # Unsolicited alerts / telemetry: forward to active CLI sockets
-                    for cli in list(relay.active_cli_sockets):
+                    # Unsolicited alerts / telemetry: forward to active CLI sockets on this channel
+                    for cli in list(ch.active_cli_sockets):
                         if not cli.closed:
                             try:
                                 await cli.send_str(msg.data)
@@ -710,7 +906,7 @@ async def handle_phone_ws(request: web.Request) -> web.WebSocketResponse:
     except Exception:
         pass
     finally:
-        relay.unregister_phone(ws)
+        ch.unregister_phone(ws)
 
     return ws
 
@@ -739,8 +935,11 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
         shield.record_failure(ip)
         return web.Response(status=401, text="Unauthorized: Invalid CLI Key")
 
-    relay: PrivateRelay = request.app["relay"]
-    if not relay.register_cli_precheck():
+    ch, dev_err = _resolve_channel(request, create=True)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
+    if not ch.register_cli_precheck():
         return web.Response(status=429, text="Too Many Requests: CLI socket limit reached")
 
     ws = web.WebSocketResponse(
@@ -749,8 +948,8 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
         autoping=True
     )
     await ws.prepare(request)
-    relay.active_cli_sockets.add(ws)
-    logger.info("CLI client connected")
+    ch.active_cli_sockets.add(ws)
+    logger.info("CLI client connected [device=%s]", ch.device_id)
 
     msg_limiter = SlidingRateLimiter(limit=WS_MSG_RATE_LIMIT, window=1.0)
     ping_limiter = SlidingRateLimiter(limit=WS_PING_RATE_LIMIT, window=1.0)
@@ -822,7 +1021,7 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
                     raw_text = msg.data
 
                 # Check phone availability
-                if relay.phone_ws is None or relay.phone_ws.closed:
+                if not ch.is_phone_online() or ch.phone_ws is None:
                     err_reply = {
                         "type": "HTTP_RPC_RESULT",
                         "requestId": req_id,
@@ -834,7 +1033,7 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
 
                 alt_id = data.get("reqId") if data.get("requestId") else None
-                registered = relay.register_request(req_id, ws, alt_id=alt_id)
+                registered = ch.register_request(req_id, ws, alt_id=alt_id)
                 if not registered:
                     err_reply = {
                         "type": "HTTP_RPC_RESULT",
@@ -847,10 +1046,10 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
 
                 try:
-                    await relay.phone_ws.send_str(raw_text)
-                    relay.last_phone_activity = now
+                    await ch.phone_ws.send_str(raw_text)
+                    ch.last_phone_activity = now
                 except Exception:
-                    relay.pop_pending(req_id, alt_id)
+                    ch.pop_pending(req_id, alt_id)
                     err_reply = {
                         "type": "HTTP_RPC_RESULT",
                         "requestId": req_id,
@@ -866,19 +1065,20 @@ async def handle_cli_ws(request: web.Request) -> web.WebSocketResponse:
     except Exception:
         pass
     finally:
-        relay.unregister_cli(ws)
+        ch.unregister_cli(ws)
 
     return ws
 
 
 async def _forward_http_rpc(
-    relay: PrivateRelay,
+    channel: Union[PrivateRelay, DeviceChannel],
     full_endpoint: str,
     payload: Dict[str, Any],
     rpc_token: str,
 ) -> Tuple[int, Dict[str, Any]]:
     """Shared HTTP-over-WS RPC forwarding helper for CLI and scoped family routes."""
-    if relay.phone_ws is None or relay.phone_ws.closed:
+    ch = channel.default_channel if isinstance(channel, PrivateRelay) else channel
+    if not ch.is_phone_online() or ch.phone_ws is None:
         return 503, {
             "success": False,
             "error": "Phone offline or disconnected from relay"
@@ -897,9 +1097,9 @@ async def _forward_http_rpc(
     fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
 
     if client_req_id:
-        registered = relay.register_request(rpc_id, fut, alt_id=str(client_req_id))
+        registered = ch.register_request(rpc_id, fut, alt_id=str(client_req_id))
     else:
-        registered = relay.register_request(rpc_id, fut, alt_id=None)
+        registered = ch.register_request(rpc_id, fut, alt_id=None)
 
     if not registered:
         return 429, {"success": False, "error": "Server busy"}
@@ -925,10 +1125,10 @@ async def _forward_http_rpc(
     timeout_sec = REQUEST_TIMEOUT_LONG if any(k in full_endpoint for k in long_timeout_patterns) else REQUEST_TIMEOUT_HTTP
 
     try:
-        await relay.phone_ws.send_str(json.dumps(rpc_msg))
-        relay.last_phone_activity = time.time()
+        await ch.phone_ws.send_str(json.dumps(rpc_msg))
+        ch.last_phone_activity = time.time()
     except Exception:
-        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
+        ch.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
         return 503, {
             "success": False,
             "error": "Phone offline or disconnected from relay"
@@ -937,7 +1137,7 @@ async def _forward_http_rpc(
     try:
         result = await asyncio.wait_for(fut, timeout=timeout_sec)
     except asyncio.TimeoutError:
-        relay.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
+        ch.pop_pending(rpc_id, str(client_req_id) if client_req_id else None)
         return 504, {
             "success": False,
             "error": "Gateway Timeout: Phone offline or unresponsive"
@@ -1022,14 +1222,16 @@ async def handle_cli_http(request: web.Request) -> web.Response:
 
     extracted_token = _extract_bearer_or_query_token(request)
     payload = await _parse_request_payload(request)
-    relay: PrivateRelay = request.app["relay"]
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
 
-    status_code, result = await _forward_http_rpc(relay, full_endpoint, payload, extracted_token)
+    status_code, result = await _forward_http_rpc(ch, full_endpoint, payload, extracted_token)
 
     is_login_init = full_endpoint in ("/api/auth/login", "/api/security/pair/request", "/api/pair/request")
     if status_code == 200 and extracted_token and not is_login_init and result.get("success") is not False:
         family_mgr: FamilyUserManager = request.app["family"]
-        family_mgr.maybe_auto_sync_device_token(extracted_token)
+        family_mgr.maybe_auto_sync_device_token(extracted_token, device_id=ch.device_id)
 
     return web.json_response(result, status=status_code)
 
@@ -1187,22 +1389,33 @@ async def handle_family_device_token(request: web.Request) -> web.Response:
     err = _verify_admin_key(request)
     if err is not None:
         return err
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+    did = ch.device_id
     family_mgr: FamilyUserManager = request.app["family"]
     if request.method == "GET":
-        return web.json_response({"success": True, "deviceToken": family_mgr.device_token_status()})
+        return web.json_response({"success": True, "deviceToken": family_mgr.device_token_status(device_id=did)})
 
     body = await _parse_request_payload(request)
+    if body.get("deviceId"):
+        cand_did = sanitize_device_id(str(body.get("deviceId")))
+        if cand_did is None:
+            return web.json_response({"success": False, "error": "Invalid deviceId"}, status=400)
+        did = cand_did
+        relay: PrivateRelay = request.app["relay"]
+        ch = relay.get_channel(did, create=False) or ch
+
     tok = str(body.get("deviceToken") if "deviceToken" in body else body.get("token", "")).strip()
     if not tok:
-        family_mgr.set_device_token("", source="")
-        return web.json_response({"success": True, "verified": False, "deviceToken": family_mgr.device_token_status()})
+        family_mgr.set_device_token("", source="", device_id=did)
+        return web.json_response({"success": True, "verified": False, "deviceToken": family_mgr.device_token_status(device_id=did)})
 
     verify = bool(body.get("verify", False))
     verified = False
     if verify:
-        relay: PrivateRelay = request.app["relay"]
-        if relay.phone_ws is not None and not relay.phone_ws.closed:
-            st, res = await _forward_http_rpc(relay, "/api/security/status", {}, tok)
+        if ch.is_phone_online():
+            st, res = await _forward_http_rpc(ch, "/api/security/status", {}, tok)
             if st == 401 or res.get("error") == "UNAUTHORIZED_DEVICE":
                 return web.json_response({
                     "success": False,
@@ -1211,11 +1424,11 @@ async def handle_family_device_token(request: web.Request) -> web.Response:
                 }, status=401)
             verified = (st == 200 and bool(res.get("success", True)))
 
-    family_mgr.set_device_token(tok, source="admin")
+    family_mgr.set_device_token(tok, source="admin", device_id=did)
     return web.json_response({
         "success": True,
         "verified": verified,
-        "deviceToken": family_mgr.device_token_status(),
+        "deviceToken": family_mgr.device_token_status(device_id=did),
     })
 
 
@@ -1305,10 +1518,13 @@ async def handle_family_portal_page(request: web.Request) -> web.StreamResponse:
     if err is not None or user is None:
         return err  # type: ignore[return-value]
     if request.query.get("format") == "json":
-        relay: PrivateRelay = request.app["relay"]
+        ch, dev_err = _resolve_channel(request, create=False)
+        if dev_err is not None or ch is None:
+            return dev_err  # type: ignore[return-value]
         family_mgr: FamilyUserManager = request.app["family"]
-        phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
-        return web.json_response(family_mgr.serialize_user_for_member(user, phone_online))
+        info = family_mgr.serialize_user_for_member(user, ch.is_phone_online())
+        info["deviceId"] = ch.device_id
+        return web.json_response(info)
     return _html_response(render_family_portal_html)
 
 
@@ -1316,11 +1532,13 @@ async def handle_family_me(request: web.Request) -> web.Response:
     user, err = _auth_family_request(request)
     if err is not None or user is None:
         return err  # type: ignore[return-value]
-    relay: PrivateRelay = request.app["relay"]
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
     family_mgr: FamilyUserManager = request.app["family"]
-    phone_online = bool(relay.phone_ws is not None and not relay.phone_ws.closed)
-    info = family_mgr.serialize_user_for_member(user, phone_online)
+    info = family_mgr.serialize_user_for_member(user, ch.is_phone_online())
     info["role"] = "family"
+    info["deviceId"] = ch.device_id
     info["ok"] = True
     return web.json_response(info)
 
@@ -1353,12 +1571,15 @@ async def handle_family_http(request: web.Request) -> web.Response:
     if not allowed:
         return web.json_response({"success": False, "error": reason}, status=403)
 
+    ch, dev_err = _resolve_channel(request, create=False)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
     family_mgr.mark_user_activity(user["id"])
     caller_tok = _extract_bearer_or_query_token(request)
-    rpc_token = family_mgr.resolve_phone_token(caller_tok)
+    rpc_token = family_mgr.resolve_phone_token(caller_tok, device_id=ch.device_id)
 
-    relay: PrivateRelay = request.app["relay"]
-    status_code, result = await _forward_http_rpc(relay, full_endpoint, payload, rpc_token)
+    status_code, result = await _forward_http_rpc(ch, full_endpoint, payload, rpc_token)
     return web.json_response(result, status=status_code)
 
 
@@ -1367,8 +1588,11 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
     if err is not None or user is None:
         return err  # type: ignore[return-value]
 
-    relay: PrivateRelay = request.app["relay"]
-    if not relay.register_family_precheck():
+    ch, dev_err = _resolve_channel(request, create=True)
+    if dev_err is not None or ch is None:
+        return dev_err  # type: ignore[return-value]
+
+    if not ch.register_family_precheck():
         return web.Response(status=429, text="Too Many Requests: Family socket limit reached")
 
     ws = web.WebSocketResponse(
@@ -1377,8 +1601,8 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
         autoping=True,
     )
     await ws.prepare(request)
-    relay.active_family_sockets.add(ws)
-    logger.info("Family client connected")
+    ch.active_family_sockets.add(ws)
+    logger.info("Family client connected [device=%s]", ch.device_id)
 
     msg_limiter = SlidingRateLimiter(limit=WS_MSG_RATE_LIMIT, window=1.0)
     ping_limiter = SlidingRateLimiter(limit=WS_PING_RATE_LIMIT, window=1.0)
@@ -1470,7 +1694,7 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
                     }))
                     continue
 
-                if relay.phone_ws is None or relay.phone_ws.closed:
+                if not ch.is_phone_online() or ch.phone_ws is None:
                     await ws.send_str(json.dumps({
                         "type": "HTTP_RPC_RESULT",
                         "requestId": req_id,
@@ -1489,10 +1713,10 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
                 clean_pkt["endpoint"] = ep
                 clean_pkt["requestId"] = req_id
                 clean_pkt["reqId"] = req_id
-                clean_pkt["token"] = family_mgr.resolve_phone_token(str(data.get("token", "")))
+                clean_pkt["token"] = family_mgr.resolve_phone_token(str(data.get("token", "")), device_id=ch.device_id)
 
                 alt_id = data.get("reqId") if data.get("requestId") else None
-                if not relay.register_request(req_id, ws, alt_id=alt_id):
+                if not ch.register_request(req_id, ws, alt_id=alt_id):
                     await ws.send_str(json.dumps({
                         "type": "HTTP_RPC_RESULT",
                         "requestId": req_id,
@@ -1503,10 +1727,10 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
 
                 try:
-                    await relay.phone_ws.send_str(json.dumps(clean_pkt))
-                    relay.last_phone_activity = now
+                    await ch.phone_ws.send_str(json.dumps(clean_pkt))
+                    ch.last_phone_activity = now
                 except Exception:
-                    relay.pop_pending(req_id, alt_id)
+                    ch.pop_pending(req_id, alt_id)
                     await ws.send_str(json.dumps({
                         "type": "HTTP_RPC_RESULT",
                         "requestId": req_id,
@@ -1520,7 +1744,7 @@ async def handle_family_ws(request: web.Request) -> web.WebSocketResponse:
     except Exception:
         pass
     finally:
-        relay.unregister_family(ws)
+        ch.unregister_family(ws)
 
     return ws
 
@@ -1537,11 +1761,89 @@ async def on_startup(app: web.Application) -> None:
 async def on_cleanup(app: web.Application) -> None:
     relay: PrivateRelay = app["relay"]
     await relay.stop_tasks()
-    if relay.phone_ws and not relay.phone_ws.closed:
-        try:
-            await relay.phone_ws.close(code=1001)
-        except Exception:
-            pass
+    for ch in list(relay.channels.values()):
+        if ch.phone_ws and not ch.phone_ws.closed:
+            try:
+                await ch.phone_ws.close(code=1001)
+            except Exception:
+                pass
+
+
+def _register_channel_routes(app: web.Application, pfx: str = "") -> None:
+    """Registers all phone, CLI, and scoped family routes at root or `/d/{device}` prefix."""
+    app.router.add_get(f"{pfx}/health", handle_health)
+    app.router.add_get(f"{pfx}/health/", handle_health)
+    app.router.add_head(f"{pfx}/health", handle_health)
+    app.router.add_get(f"{pfx}/healthz", handle_health)
+    app.router.add_get(f"{pfx}/healthz/", handle_health)
+    app.router.add_get(f"{pfx}/ping", handle_health)
+    app.router.add_get(f"{pfx}/ping/", handle_health)
+
+    app.router.add_get(rf"{pfx}/c/{{key}}/health", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/health/", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/status", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/status/", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/ping", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/ping/", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/api/health", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/api/health/", handle_cli_health)
+    app.router.add_get(rf"{pfx}/c/{{key}}/devices", handle_cli_devices)
+
+    app.router.add_get(rf"{pfx}/c/{{key}}/family", handle_family_admin_page)
+    app.router.add_get(rf"{pfx}/c/{{key}}/family/", handle_family_admin_page)
+    app.router.add_get(rf"{pfx}/c/{{key}}/admin", handle_family_admin_page)
+    app.router.add_get(rf"{pfx}/c/{{key}}/family/scopes", handle_family_scopes)
+    app.router.add_get(rf"{pfx}/c/{{key}}/family/users", handle_family_users_list)
+    app.router.add_post(rf"{pfx}/c/{{key}}/family/users", handle_family_user_create)
+    app.router.add_patch(rf"{pfx}/c/{{key}}/family/users/{{uid}}", handle_family_user_update)
+    app.router.add_post(rf"{pfx}/c/{{key}}/family/users/{{uid}}/update", handle_family_user_update)
+    app.router.add_post(rf"{pfx}/c/{{key}}/family/users/{{uid}}/rotate", handle_family_user_rotate)
+    app.router.add_delete(rf"{pfx}/c/{{key}}/family/users/{{uid}}", handle_family_user_delete)
+    app.router.add_post(rf"{pfx}/c/{{key}}/family/users/{{uid}}/delete", handle_family_user_delete)
+    app.router.add_get(rf"{pfx}/c/{{key}}/family/device-token", handle_family_device_token)
+    app.router.add_post(rf"{pfx}/c/{{key}}/family/device-token", handle_family_device_token)
+    app.router.add_get(rf"{pfx}/c/{{key}}/family/export-env", handle_family_export_env)
+
+    app.router.add_get(rf"{pfx}/p/{{key}}/health", handle_phone_health)
+    app.router.add_get(rf"{pfx}/p/{{key}}/health/", handle_phone_health)
+    app.router.add_get(rf"{pfx}/p/{{key}}/ping", handle_phone_health)
+    app.router.add_get(rf"{pfx}/p/{{key}}/ping/", handle_phone_health)
+    app.router.add_get(rf"{pfx}/p/{{key}}/status", handle_phone_health)
+    app.router.add_get(rf"{pfx}/p/{{key}}/status/", handle_phone_health)
+
+    app.router.add_get(rf"{pfx}/p/{{key}}/ws", handle_phone_ws)
+    app.router.add_get(rf"{pfx}/p/{{key}}/ws/", handle_phone_ws)
+    app.router.add_get(rf"{pfx}/p/{{key}}", handle_phone_ws)
+    app.router.add_get(rf"{pfx}/p/{{key}}/", handle_phone_ws)
+
+    app.router.add_get(rf"{pfx}/c/{{key}}/ws", handle_cli_ws)
+    app.router.add_get(rf"{pfx}/c/{{key}}/ws/", handle_cli_ws)
+    app.router.add_get(rf"{pfx}/c/{{key}}", handle_cli_ws)
+    app.router.add_get(rf"{pfx}/c/{{key}}/", handle_cli_ws)
+    app.router.add_get(f"{pfx}/ws", handle_cli_ws)
+    app.router.add_get(f"{pfx}/ws/", handle_cli_ws)
+
+    app.router.add_get(rf"{pfx}/c/{{key}}/send_cmd.py", handle_cli_http)
+
+    app.router.add_get(rf"{pfx}/c/{{key}}/api/{{endpoint:.*}}", handle_cli_http)
+    app.router.add_post(rf"{pfx}/c/{{key}}/api/{{endpoint:.*}}", handle_cli_http)
+    app.router.add_get(rf"{pfx}/c/{{key}}/api", handle_cli_http)
+    app.router.add_post(rf"{pfx}/c/{{key}}/api", handle_cli_http)
+
+    for scope_pfx in ("u", "f"):
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}", handle_family_portal_page)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/", handle_family_portal_page)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/me", handle_family_me)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/profile", handle_family_me)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/status", handle_family_me)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/health", handle_family_me)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/ping", handle_family_me)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/ws", handle_family_ws)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/ws/", handle_family_ws)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
+        app.router.add_post(rf"{pfx}/{scope_pfx}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
+        app.router.add_get(rf"{pfx}/{scope_pfx}/{{key}}/api", handle_family_http)
+        app.router.add_post(rf"{pfx}/{scope_pfx}/{{key}}/api", handle_family_http)
 
 
 def create_app() -> web.Application:
@@ -1562,93 +1864,16 @@ def create_app() -> web.Application:
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
 
-    # 1. Public Health Check (/health, /healthz, /ping)
-    app.router.add_get("/health", handle_health)
-    app.router.add_get("/health/", handle_health)
-    app.router.add_head("/health", handle_health)
-    app.router.add_get("/healthz", handle_health)
-    app.router.add_get("/healthz/", handle_health)
-    app.router.add_get("/ping", handle_health)
-    app.router.add_get("/ping/", handle_health)
+    # Register default channel routes and isolated multi-device `/d/{device}/...` routes
+    _register_channel_routes(app, "")
+    _register_channel_routes(app, r"/d/{device}")
 
-    # 2. Authenticated CLI Health & Diagnostics (/c/{CLI_KEY}/health)
-    app.router.add_get(r"/c/{key}/health", handle_cli_health)
-    app.router.add_get(r"/c/{key}/health/", handle_cli_health)
-    app.router.add_get(r"/c/{key}/status", handle_cli_health)
-    app.router.add_get(r"/c/{key}/status/", handle_cli_health)
-    app.router.add_get(r"/c/{key}/ping", handle_cli_health)
-    app.router.add_get(r"/c/{key}/ping/", handle_cli_health)
-    app.router.add_get(r"/c/{key}/api/health", handle_cli_health)
-    app.router.add_get(r"/c/{key}/api/health/", handle_cli_health)
-
-    # 3. Owner Admin Family Access Control UI & Management APIs (/c/{CLI_KEY}/family...)
-    app.router.add_get(r"/c/{key}/family", handle_family_admin_page)
-    app.router.add_get(r"/c/{key}/family/", handle_family_admin_page)
-    app.router.add_get(r"/c/{key}/admin", handle_family_admin_page)
-    app.router.add_get(r"/c/{key}/family/scopes", handle_family_scopes)
-    app.router.add_get(r"/c/{key}/family/users", handle_family_users_list)
-    app.router.add_post(r"/c/{key}/family/users", handle_family_user_create)
-    app.router.add_patch(r"/c/{key}/family/users/{uid}", handle_family_user_update)
-    app.router.add_post(r"/c/{key}/family/users/{uid}/update", handle_family_user_update)
-    app.router.add_post(r"/c/{key}/family/users/{uid}/rotate", handle_family_user_rotate)
-    app.router.add_delete(r"/c/{key}/family/users/{uid}", handle_family_user_delete)
-    app.router.add_post(r"/c/{key}/family/users/{uid}/delete", handle_family_user_delete)
-    app.router.add_get(r"/c/{key}/family/device-token", handle_family_device_token)
-    app.router.add_post(r"/c/{key}/family/device-token", handle_family_device_token)
-    app.router.add_get(r"/c/{key}/family/export-env", handle_family_export_env)
-
-    # 4. Authenticated Phone Health (/p/{PHONE_KEY}/health)
-    app.router.add_get(r"/p/{key}/health", handle_phone_health)
-    app.router.add_get(r"/p/{key}/health/", handle_phone_health)
-    app.router.add_get(r"/p/{key}/ping", handle_phone_health)
-    app.router.add_get(r"/p/{key}/ping/", handle_phone_health)
-    app.router.add_get(r"/p/{key}/status", handle_phone_health)
-    app.router.add_get(r"/p/{key}/status/", handle_phone_health)
-
-    # 5. Phone-Only WebSocket (/p/{PHONE_KEY}/ws)
-    app.router.add_get(r"/p/{key}/ws", handle_phone_ws)
-    app.router.add_get(r"/p/{key}/ws/", handle_phone_ws)
-    app.router.add_get(r"/p/{key}", handle_phone_ws)
-    app.router.add_get(r"/p/{key}/", handle_phone_ws)
-
-    # 6. CLI-Only WebSocket (/c/{CLI_KEY}/ws, /ws)
-    app.router.add_get(r"/c/{key}/ws", handle_cli_ws)
-    app.router.add_get(r"/c/{key}/ws/", handle_cli_ws)
-    app.router.add_get(r"/c/{key}", handle_cli_ws)
-    app.router.add_get(r"/c/{key}/", handle_cli_ws)
-    app.router.add_get(r"/ws", handle_cli_ws)
-    app.router.add_get(r"/ws/", handle_cli_ws)
-
-    # 7. Optional CLI script download
-    app.router.add_get(r"/c/{key}/send_cmd.py", handle_cli_http)
-
-    # 8. CLI-Only HTTP REST-to-WS Bridge (/c/{CLI_KEY}/api/{endpoint:.*})
-    app.router.add_get(r"/c/{key}/api/{endpoint:.*}", handle_cli_http)
-    app.router.add_post(r"/c/{key}/api/{endpoint:.*}", handle_cli_http)
-    app.router.add_get(r"/c/{key}/api", handle_cli_http)
-    app.router.add_post(r"/c/{key}/api", handle_cli_http)
-
-    # 9. Browser Root + Member Sign-In UI & Scoped Family User Routes (/, /members, /u/{USER_KEY}, /f/{USER_KEY})
+    # Browser Root & Member Sign-In UI
     app.router.add_get("/", handle_root_browser_portal)
     for login_path in ("/members", "/members/", "/member", "/member/", "/portal", "/portal/"):
         app.router.add_get(login_path, handle_member_login_page)
     app.router.add_post("/members/auth", handle_member_login_auth)
     app.router.add_post("/portal/auth", handle_member_login_auth)
-
-    for prefix in ("u", "f"):
-        app.router.add_get(rf"/{prefix}/{{key}}", handle_family_portal_page)
-        app.router.add_get(rf"/{prefix}/{{key}}/", handle_family_portal_page)
-        app.router.add_get(rf"/{prefix}/{{key}}/me", handle_family_me)
-        app.router.add_get(rf"/{prefix}/{{key}}/profile", handle_family_me)
-        app.router.add_get(rf"/{prefix}/{{key}}/status", handle_family_me)
-        app.router.add_get(rf"/{prefix}/{{key}}/health", handle_family_me)
-        app.router.add_get(rf"/{prefix}/{{key}}/ping", handle_family_me)
-        app.router.add_get(rf"/{prefix}/{{key}}/ws", handle_family_ws)
-        app.router.add_get(rf"/{prefix}/{{key}}/ws/", handle_family_ws)
-        app.router.add_get(rf"/{prefix}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
-        app.router.add_post(rf"/{prefix}/{{key}}/api/{{endpoint:.*}}", handle_family_http)
-        app.router.add_get(rf"/{prefix}/{{key}}/api", handle_family_http)
-        app.router.add_post(rf"/{prefix}/{{key}}/api", handle_family_http)
 
     return app
 
